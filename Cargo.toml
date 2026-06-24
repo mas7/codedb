@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = ["crates/codedb-store", "crates/codedb"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "local"
+
+[workspace.dependencies]
+blake3 = "1"
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["use-std"] }
+thiserror = "1"
+clap = { version = "4", features = ["derive"] }
+anyhow = "1"
+proptest = "1"
+tempfile = "3"
+
+[workspace.lints.rust]
+missing_docs = "warn"
