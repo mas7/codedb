@@ -4,9 +4,11 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 pub mod error;
+pub mod fact;
 pub mod hash;
 pub mod object;
 
 pub use error::StoreError;
+pub use fact::{FactKind, RawFact};
 pub use hash::Hash;
 pub use object::ObjectStore;
