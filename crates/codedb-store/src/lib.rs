@@ -7,6 +7,7 @@ pub mod error;
 pub mod fact;
 pub mod hash;
 pub mod object;
+pub mod segment;
 
 pub use error::StoreError;
 pub use fact::{FactKind, RawFact};
