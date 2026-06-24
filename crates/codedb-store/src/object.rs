@@ -38,16 +38,7 @@ impl ObjectStore {
         if dest.exists() {
             return Ok(h);
         }
-        let parent = dest.parent().expect("object path has parent").to_path_buf();
-        std::fs::create_dir_all(&parent).map_err(|e| StoreError::Io {
-            path: parent,
-            source: e,
-        })?;
-        // TEMP (Task 2): direct write; Task 6 replaces this with the crash-safe atomic_write.
-        std::fs::write(&dest, bytes).map_err(|e| StoreError::Io {
-            path: dest,
-            source: e,
-        })?;
+        crate::commit::atomic_write(&dest, bytes)?;
         Ok(h)
     }
 

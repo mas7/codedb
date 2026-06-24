@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+pub mod commit;
 pub mod error;
 pub mod fact;
 pub mod hash;
@@ -10,6 +11,7 @@ pub mod manifest;
 pub mod object;
 pub mod segment;
 
+pub use commit::{begin_commit, publish, put_index_bytes, put_segment_bytes, read_current, Commit};
 pub use error::StoreError;
 pub use fact::{FactKind, RawFact};
 pub use hash::Hash;
