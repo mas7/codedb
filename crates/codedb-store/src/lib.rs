@@ -5,6 +5,8 @@
 
 pub mod error;
 pub mod hash;
+pub mod object;
 
 pub use error::StoreError;
 pub use hash::Hash;
+pub use object::ObjectStore;
