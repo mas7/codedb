@@ -1,5 +1,6 @@
 //! CodeDB command-line interface.
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
+#![forbid(unsafe_code)]
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use codedb_store::{gc, read_current, Manifest, ObjectStore, Snapshot};
