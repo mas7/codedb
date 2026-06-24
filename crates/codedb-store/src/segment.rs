@@ -61,7 +61,10 @@ pub fn decode_segment(bytes: &[u8]) -> Result<Vec<RawFact>, StoreError> {
     let body_end = body_start
         .checked_add(body_len)
         .ok_or_else(|| StoreError::Decode("body_len overflow".into()))?;
-    if body_end + FOOTER != bytes.len() {
+    let total = body_end
+        .checked_add(FOOTER)
+        .ok_or_else(|| StoreError::Decode("body_len overflow".into()))?;
+    if total != bytes.len() {
         return Err(StoreError::Decode(
             "segment length mismatch (truncation?)".into(),
         ));
@@ -157,6 +160,19 @@ mod tests {
             decode_segment(&bytes),
             Err(StoreError::Integrity { .. } | StoreError::Decode(_))
         ));
+    }
+
+    #[test]
+    fn pathological_body_len_does_not_panic() {
+        // 60 bytes = HEADER(24) + FOOTER(36): passes the minimum-length check.
+        let mut bytes = vec![0u8; 24 + 36];
+        bytes[..8].copy_from_slice(b"CDB1SEG\0");
+        bytes[8..10].copy_from_slice(&1u16.to_le_bytes()); // format_version
+                                                           // body_len = usize::MAX - 24 (as u64) -> HEADER.checked_add => Some(usize::MAX)
+        let body_len = (usize::MAX - 24) as u64;
+        bytes[16..24].copy_from_slice(&body_len.to_le_bytes());
+        // Must return Err, NOT panic.
+        assert!(decode_segment(&bytes).is_err());
     }
 
     use proptest::prelude::*;
