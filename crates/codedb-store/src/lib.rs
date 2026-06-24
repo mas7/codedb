@@ -6,10 +6,12 @@
 pub mod error;
 pub mod fact;
 pub mod hash;
+pub mod manifest;
 pub mod object;
 pub mod segment;
 
 pub use error::StoreError;
 pub use fact::{FactKind, RawFact};
 pub use hash::Hash;
+pub use manifest::{IndexRef, Manifest, SegmentRef, SourceMeta};
 pub use object::ObjectStore;
