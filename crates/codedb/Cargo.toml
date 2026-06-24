@@ -13,5 +13,8 @@ codedb-store = { path = "../codedb-store" }
 clap.workspace = true
 anyhow.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true
