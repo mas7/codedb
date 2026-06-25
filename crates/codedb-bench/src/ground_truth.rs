@@ -9,6 +9,14 @@
 //! **As-of guard:** only `parent_sha` content is read into the index (via
 //! `ParentSnapshot`). The child commit's file content is never indexed; only
 //! `git show <parent>:<file>` byte offsets are used for hunk line mapping.
+//!
+//! ## Symbol-recall ground truth: scope and v1 limitations
+//!
+//! v1 symbol-recall ground truth covers existing parent symbols that were
+//! modified or deleted. Pure in-file additions (hunks with `count == 0`) are
+//! credited to files only: the newly-added symbol has no parent bytes to map,
+//! so it cannot be attributed to a parent-side symbol. File-recall is
+//! unaffected by this limitation.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -86,30 +94,32 @@ fn build_line_starts(content: &[u8]) -> Vec<u32> {
     starts
 }
 
-/// Return the byte offset of 1-based line `line` in `line_starts`.
+/// Return the byte offset of 1-based line `line` in `line_starts`, or `None`
+/// when `line` is out of range.
 ///
-/// Clamps to the last valid line if `line` is out of range; never panics.
-fn line_to_byte(line_starts: &[u32], line: u32) -> u32 {
+/// Returning `None` for out-of-range lines prevents clamping to the EOF byte,
+/// which would misattribute a trailing symbol to a hunk that does not actually
+/// touch it.
+fn line_to_byte(line_starts: &[u32], line: u32) -> Option<u32> {
     if line_starts.is_empty() {
-        return 0;
+        return None;
     }
     // 1-based line → 0-based index.
     let idx = (line as usize).saturating_sub(1);
-    let idx = idx.min(line_starts.len() - 1);
-    line_starts[idx]
+    if idx >= line_starts.len() {
+        return None;
+    }
+    Some(line_starts[idx])
 }
 
 /// A single parent-side hunk range: lines `[start, start + count)` (1-based,
-/// `count` lines).  If `count == 0` it is a pure addition — use `anchor` as
-/// the fallback line (the parent line the additions are inserted after).
+/// `count` lines).  If `count == 0` it is a pure addition.
 #[derive(Debug)]
 struct Hunk {
     /// 1-based start line on the parent side.
     start: u32,
     /// Number of parent-side lines removed/changed (0 = pure addition).
     count: u32,
-    /// For pure additions (`count == 0`): the parent line number to anchor on.
-    anchor: u32,
 }
 
 /// Parse `@@ -a[,b] +c[,d] @@` headers from unified-0 diff output.
@@ -150,11 +160,7 @@ fn parse_hunks(diff_text: &str) -> Vec<Hunk> {
         let a: u32 = a_str.trim().parse().unwrap_or(0);
         let b: u32 = b_str.trim().parse().unwrap_or(0);
 
-        hunks.push(Hunk {
-            start: a,
-            count: b,
-            anchor: a,
-        });
+        hunks.push(Hunk { start: a, count: b });
     }
 
     hunks
@@ -176,16 +182,22 @@ fn parse_hunks(diff_text: &str) -> Vec<Hunk> {
 ///
 /// 2. Build a line-to-byte-start table over the parent content.
 ///
-/// 3. Run `git diff --unified=0 <parent> <sha> -- <f>` and parse `@@` headers
-///    to get tight parent-side hunk ranges.
+/// 3. Resolve the full 40-hex child SHA from `task.id` via
+///    `git rev-parse <task.id>^{commit}`.  Run
+///    `git diff --unified=0 <parent> <full_child> -- <f>` and parse `@@`
+///    headers to get tight parent-side hunk ranges.
+///    A non-zero exit from the diff command is a real error and is propagated.
 ///
-/// 4. For each hunk, compute the relevant parent-side byte offset:
-///    - Modified lines (`count > 0`): use `line_starts[start]`.
-///    - Pure addition (`count == 0`): use `line_starts[max(anchor, 1)]` — the
-///      insertion point's anchor line in the parent.
+/// 4. For each hunk with `count > 0`, iterate every parent-side line
+///    `line in start..=(start + count - 1)`.  For each line, call
+///    `line_to_byte` (returns `None` for out-of-range lines — skipped) and
+///    then `symbol_at(&snap.ix, f, byte)`.  All hit `name_path`s are inserted
+///    into `symbols` (BTreeSet deduplicates).
 ///
-/// 5. Call `symbol_at(&snap.ix, f, byte)` for each byte offset and insert any
-///    returned `name_path` into `symbols`.
+///    Pure-addition hunks (`count == 0`) do not attribute any symbol; the
+///    newly-added symbol has no parent bytes to map.  v1 symbol-recall ground
+///    truth covers existing parent symbols that were modified/deleted; pure
+///    in-file additions are credited to files only.
 ///
 /// ## As-of guarantee
 ///
@@ -202,6 +214,9 @@ pub fn ground_truth(
     snap: &ParentSnapshot,
 ) -> Result<GroundTruth, BenchError> {
     let mut symbols: BTreeSet<String> = BTreeSet::new();
+
+    // Resolve the full 40-hex child SHA once.
+    let full_child = git_str(repo, &["rev-parse", &format!("{}^{{commit}}", task.id)])?;
 
     for file in &task.gt_files {
         // 1. Attempt to read the parent-side content.
@@ -221,17 +236,13 @@ pub fn ground_truth(
         // 2. Build line-start table from parent content.
         let line_starts = build_line_starts(&parent_bytes);
 
-        // 3. Parse tight hunks from `git diff --unified=0 <parent> <sha> -- <f>`.
-        let diff_text = match git_str(
+        // 3. Parse tight hunks from
+        //    `git diff --unified=0 <parent> <full_child> -- <f>`.
+        //    A non-zero exit is a real diff error — propagate it.
+        let diff_text = git_str(
             repo,
-            &["diff", "--unified=0", &task.parent, &task.id, "--", file],
-        ) {
-            Ok(s) => s,
-            Err(_) => {
-                // No diff output (e.g. unrelated file) — skip.
-                continue;
-            }
-        };
+            &["diff", "--unified=0", &task.parent, &full_child, "--", file],
+        )?;
 
         // If the diff is empty, no parent-side lines changed.
         if diff_text.is_empty() {
@@ -240,20 +251,30 @@ pub fn ground_truth(
 
         let hunks = parse_hunks(&diff_text);
 
-        // 4 + 5. Map each hunk to a parent-side byte and query symbol_at.
+        // 4. Map each hunk to parent-side bytes and query symbol_at.
         for hunk in &hunks {
-            let parent_line = if hunk.count == 0 {
-                // Pure addition: anchor on the parent line the additions follow.
-                hunk.anchor.max(1)
-            } else {
-                hunk.start.max(1)
-            };
+            if hunk.count == 0 {
+                // v1 symbol-recall ground truth covers existing parent symbols
+                // that were modified/deleted; pure in-file additions are
+                // credited to files only (the new symbol has no parent bytes
+                // to map). File-recall is unaffected.
+                continue;
+            }
 
-            let byte = line_to_byte(&line_starts, parent_line);
-            let result = symbol_at(&snap.ix, file, byte);
+            // Iterate every parent line in [start, start + count - 1].
+            let first_line = hunk.start.max(1);
+            let last_line = hunk.start + hunk.count - 1;
+            for parent_line in first_line..=last_line {
+                // I1: skip out-of-range lines rather than clamping to EOF.
+                let byte = match line_to_byte(&line_starts, parent_line) {
+                    Some(b) => b,
+                    None => continue,
+                };
 
-            if let Some(hit) = result.items.into_iter().next() {
-                symbols.insert(hit.name_path);
+                let result = symbol_at(&snap.ix, file, byte);
+                for hit in result.items {
+                    symbols.insert(hit.name_path);
+                }
             }
         }
     }
@@ -331,6 +352,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// A modified function body should appear in `symbols`; the file in `files`.
+    /// Confirms the existing count>0 single-symbol path still works after all fixes.
     #[test]
     fn ground_truth_modified_function_in_symbols_and_files() {
         let (dir, repo) = make_repo();
@@ -537,6 +559,225 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // C1: multi-function deletion yields ALL touched symbols
+    // -----------------------------------------------------------------------
+
+    /// A commit that DELETES two adjacent top-level functions in one large hunk
+    /// must produce BOTH function name_paths in `gt_symbols`.
+    ///
+    /// Before the C1 fix only the first function was credited (only the hunk
+    /// start line was probed).  After the fix every line in the hunk range is
+    /// iterated, so both symbols are found.
+    #[test]
+    fn ground_truth_delete_two_functions_both_in_symbols() {
+        let (dir, repo) = make_repo();
+
+        // Parent: two adjacent top-level functions.
+        let _parent_sha = write_commit(
+            &repo,
+            &[(
+                "src/lib.rs",
+                concat!(
+                    "/// First function.\n",
+                    "pub fn alpha() -> u32 { 1 }\n",
+                    "\n",
+                    "/// Second function.\n",
+                    "pub fn beta() -> u32 { 2 }\n",
+                ),
+            )],
+            "add alpha and beta functions for computation pipeline",
+        );
+
+        // Child: delete BOTH functions in a single edit (the diff will produce
+        // one hunk spanning lines 1-5, covering both functions).
+        let child_sha = write_commit(
+            &repo,
+            &[("src/lib.rs", "")],
+            "remove alpha and beta functions no longer needed",
+        );
+
+        let task = build_task(&repo, &child_sha)
+            .expect("build_task")
+            .expect("Some(task)");
+        let snap = build_parent_snapshot(&repo, &task.parent).expect("build_parent_snapshot");
+        let gt = ground_truth(&repo, &task, &snap).expect("ground_truth");
+
+        assert!(
+            gt.files.contains("src/lib.rs"),
+            "src/lib.rs must be in gt.files; got: {:?}",
+            gt.files
+        );
+
+        let has_alpha = gt.symbols.iter().any(|s| s.contains("alpha"));
+        let has_beta = gt.symbols.iter().any(|s| s.contains("beta"));
+        assert!(
+            has_alpha,
+            "expected 'alpha' in gt.symbols after full-range hunk iteration; got: {:?}",
+            gt.symbols
+        );
+        assert!(
+            has_beta,
+            "expected 'beta' in gt.symbols after full-range hunk iteration; got: {:?}",
+            gt.symbols
+        );
+
+        drop(dir);
+    }
+
+    // -----------------------------------------------------------------------
+    // I2: pure in-file addition does not mis-credit the preceding symbol
+    // -----------------------------------------------------------------------
+
+    /// A commit that INSERTS a brand-new function between two existing ones
+    /// must NOT put the preceding function in `gt_symbols` (no mis-attribution).
+    /// The file IS in `gt_files`.
+    #[test]
+    fn ground_truth_pure_insertion_no_symbol_mis_attribution() {
+        let (dir, repo) = make_repo();
+
+        // Parent: two existing functions, `first` and `last`.
+        let _parent_sha = write_commit(
+            &repo,
+            &[(
+                "src/lib.rs",
+                concat!(
+                    "/// First function.\n",
+                    "pub fn first() -> u32 { 1 }\n",
+                    "\n",
+                    "/// Last function.\n",
+                    "pub fn last() -> u32 { 99 }\n",
+                ),
+            )],
+            "add first and last functions for boundary handling",
+        );
+
+        // Child: insert a NEW function between them (pure addition — no parent
+        // lines are deleted).
+        let child_sha = write_commit(
+            &repo,
+            &[(
+                "src/lib.rs",
+                concat!(
+                    "/// First function.\n",
+                    "pub fn first() -> u32 { 1 }\n",
+                    "\n",
+                    "/// Middle function — newly added.\n",
+                    "pub fn middle() -> u32 { 50 }\n",
+                    "\n",
+                    "/// Last function.\n",
+                    "pub fn last() -> u32 { 99 }\n",
+                ),
+            )],
+            "add middle function for interpolation between boundary values",
+        );
+
+        let task = build_task(&repo, &child_sha)
+            .expect("build_task")
+            .expect("Some(task)");
+        let snap = build_parent_snapshot(&repo, &task.parent).expect("build_parent_snapshot");
+        let gt = ground_truth(&repo, &task, &snap).expect("ground_truth");
+
+        // File must still be credited.
+        assert!(
+            gt.files.contains("src/lib.rs"),
+            "src/lib.rs must be in gt.files; got: {:?}",
+            gt.files
+        );
+
+        // The preceding parent symbol (`first`) must NOT be mis-attributed.
+        let has_first = gt.symbols.iter().any(|s| s.contains("first"));
+        assert!(
+            !has_first,
+            "pure insertion must NOT mis-attribute the preceding 'first' symbol; got: {:?}",
+            gt.symbols
+        );
+
+        // The new symbol (`middle`) cannot appear in symbols (not in parent).
+        let has_middle = gt.symbols.iter().any(|s| s.contains("middle"));
+        assert!(
+            !has_middle,
+            "newly added symbol 'middle' must not appear in gt.symbols; got: {:?}",
+            gt.symbols
+        );
+
+        drop(dir);
+    }
+
+    // -----------------------------------------------------------------------
+    // I1: append-at-EOF does not spuriously credit a trailing symbol
+    // -----------------------------------------------------------------------
+
+    /// A commit that APPENDS a new function at the very end of a file must not
+    /// credit any preceding (or trailing) parent symbol via EOF clamping.
+    /// The file IS in `gt_files`.
+    #[test]
+    fn ground_truth_append_at_eof_no_spurious_symbol() {
+        let (dir, repo) = make_repo();
+
+        // Parent: one function.
+        let _parent_sha = write_commit(
+            &repo,
+            &[(
+                "src/lib.rs",
+                concat!(
+                    "/// Existing function.\n",
+                    "pub fn existing() -> u32 { 42 }\n",
+                ),
+            )],
+            "add existing function for baseline computation",
+        );
+
+        // Child: append a brand-new function AFTER the last line (pure addition
+        // at EOF — the hunk will be @@ -2,0 +3,N @@ or similar).
+        let child_sha = write_commit(
+            &repo,
+            &[(
+                "src/lib.rs",
+                concat!(
+                    "/// Existing function.\n",
+                    "pub fn existing() -> u32 { 42 }\n",
+                    "\n",
+                    "/// Appended function.\n",
+                    "pub fn appended() -> u32 { 99 }\n",
+                ),
+            )],
+            "add appended function for extended result range",
+        );
+
+        let task = build_task(&repo, &child_sha)
+            .expect("build_task")
+            .expect("Some(task)");
+        let snap = build_parent_snapshot(&repo, &task.parent).expect("build_parent_snapshot");
+        let gt = ground_truth(&repo, &task, &snap).expect("ground_truth");
+
+        // File must be in gt_files.
+        assert!(
+            gt.files.contains("src/lib.rs"),
+            "src/lib.rs must be in gt.files; got: {:?}",
+            gt.files
+        );
+
+        // No symbol should be credited — both the new appended fn (not in
+        // parent) and the old existing fn (its lines were not touched) should
+        // be absent from symbols.
+        let has_appended = gt.symbols.iter().any(|s| s.contains("appended"));
+        assert!(
+            !has_appended,
+            "appended (new) symbol must not appear in gt.symbols; got: {:?}",
+            gt.symbols
+        );
+
+        let has_existing = gt.symbols.iter().any(|s| s.contains("existing"));
+        assert!(
+            !has_existing,
+            "existing symbol must not be spuriously credited by EOF clamping; got: {:?}",
+            gt.symbols
+        );
+
+        drop(dir);
+    }
+
+    // -----------------------------------------------------------------------
     // Unit tests for internal helpers
     // -----------------------------------------------------------------------
 
@@ -554,15 +795,32 @@ mod tests {
         assert_eq!(starts, vec![0, 3, 6]);
     }
 
+    /// I1: `line_to_byte` returns `None` for out-of-range lines instead of
+    /// clamping to the EOF byte.
     #[test]
-    fn line_to_byte_clamps_out_of_range() {
+    fn line_to_byte_returns_none_for_out_of_range() {
         let starts = vec![0u32, 5, 10];
-        // Line 100 → clamped to last entry (10).
-        assert_eq!(line_to_byte(&starts, 100), 10);
+        // Line 100 is out of range → None (not clamped to 10).
+        assert_eq!(line_to_byte(&starts, 100), None);
+        // Line 4 is out of range (only 3 lines: 1, 2, 3) → None.
+        assert_eq!(line_to_byte(&starts, 4), None);
+    }
+
+    #[test]
+    fn line_to_byte_valid_lines() {
+        let starts = vec![0u32, 5, 10];
         // Line 1 → 0.
-        assert_eq!(line_to_byte(&starts, 1), 0);
+        assert_eq!(line_to_byte(&starts, 1), Some(0));
         // Line 2 → 5.
-        assert_eq!(line_to_byte(&starts, 2), 5);
+        assert_eq!(line_to_byte(&starts, 2), Some(5));
+        // Line 3 → 10.
+        assert_eq!(line_to_byte(&starts, 3), Some(10));
+    }
+
+    #[test]
+    fn line_to_byte_empty_starts() {
+        let starts: Vec<u32> = vec![];
+        assert_eq!(line_to_byte(&starts, 1), None);
     }
 
     #[test]
@@ -582,7 +840,6 @@ mod tests {
         assert_eq!(hunks.len(), 1);
         assert_eq!(hunks[0].start, 5);
         assert_eq!(hunks[0].count, 0);
-        assert_eq!(hunks[0].anchor, 5);
     }
 
     #[test]
