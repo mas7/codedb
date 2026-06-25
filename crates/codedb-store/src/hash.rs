@@ -1,7 +1,9 @@
 //! Content hashing (BLAKE3-256) and hex rendering.
 
 /// A 256-bit BLAKE3 content hash, rendered/parsed as lowercase hex.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct Hash([u8; 32]);
 
 impl Hash {
