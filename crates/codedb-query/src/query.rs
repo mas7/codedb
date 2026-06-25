@@ -438,7 +438,8 @@ pub fn imports(ix: &Indexes, file: &str, opts: &QueryOpts) -> QueryResult<Import
         .map(|edges| edges.iter().any(|e| e.kind == EdgeKind::Imports))
         .unwrap_or(false);
 
-    let mut raw: Vec<(Confidence, String, Option<String>)> = Vec::new();
+    // (confidence, imported_path, local_name, import_fact_id)
+    let mut raw: Vec<(Confidence, String, Option<String>, Hash)> = Vec::new();
 
     for imp in &ix.imports {
         if imp.file != file_id {
@@ -474,18 +475,22 @@ pub fn imports(ix: &Indexes, file: &str, opts: &QueryOpts) -> QueryResult<Import
             confidence,
             imp.imported_path.clone(),
             imp.local_name.clone(),
+            imp.id,
         ));
     }
 
-    // Sort: (Reverse(confidence), imported_path).
-    raw.sort_by(|(ca, pa, _), (cb, pb, _)| {
-        Reverse(*ca).cmp(&Reverse(*cb)).then_with(|| pa.cmp(pb))
+    // Sort: (Reverse(confidence), imported_path, id) — formal total order.
+    raw.sort_by(|(ca, pa, _, ia), (cb, pb, _, ib)| {
+        Reverse(*ca)
+            .cmp(&Reverse(*cb))
+            .then_with(|| pa.cmp(pb))
+            .then_with(|| ia.cmp(ib))
     });
 
-    let confidences: Vec<Confidence> = raw.iter().map(|(c, _, _)| *c).collect();
+    let confidences: Vec<Confidence> = raw.iter().map(|(c, _, _, _)| *c).collect();
     let mut items: Vec<ImportHit> = raw
         .into_iter()
-        .map(|(confidence, imported_path, local_name)| ImportHit {
+        .map(|(confidence, imported_path, local_name, _id)| ImportHit {
             imported_path,
             local_name,
             confidence,

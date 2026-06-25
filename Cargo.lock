@@ -207,8 +207,10 @@ dependencies = [
  "anyhow",
  "clap",
  "codedb-extract",
+ "codedb-query",
  "codedb-resolve",
  "codedb-store",
+ "serde_json",
  "tempfile",
 ]
 
