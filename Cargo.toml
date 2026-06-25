@@ -5,6 +5,7 @@ members = [
     "crates/codedb-extract",
     "crates/codedb-resolve",
     "crates/codedb-query",
+    "crates/codedb-context",
     "crates/codedb",
 ]
 

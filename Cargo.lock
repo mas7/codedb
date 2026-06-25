@@ -206,10 +206,24 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "codedb-context",
  "codedb-extract",
  "codedb-query",
  "codedb-resolve",
  "codedb-store",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "codedb-context"
+version = "0.1.0"
+dependencies = [
+ "codedb-extract",
+ "codedb-query",
+ "codedb-resolve",
+ "codedb-store",
+ "serde",
  "serde_json",
  "tempfile",
 ]

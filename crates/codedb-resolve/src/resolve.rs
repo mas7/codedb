@@ -24,7 +24,7 @@
 //! | Multi-segment ref → >1 symbols (ambiguous)         | Syntactic   | yes (each)     |
 //! | Multi-segment ref → 0 known symbols                | Textual (External) | no        |
 //! | `MacroInvoke` ref → 0 candidates                  | Unknown (Opaque) | yes         |
-//! | Calls edge (enclosing_symbol present)              | same as References | same      |
+//! | Calls edge (innermost def_range encloser, or `enclosing_symbol` fallback) | same as References | same |
 
 use std::collections::HashMap;
 
@@ -118,6 +118,13 @@ pub fn resolve_edges(loaded: &Loaded, scopes: &ScopeModel) -> Vec<Edge> {
     // Build a file → vec-of-import-targets map for fast lookup.
     let file_imports = build_file_imports(loaded);
 
+    // Build a per-file encloser index: file → Vec<(start_byte, end_byte, sym_id)>
+    // for every symbol that has a resolvable def_range. Used to find the
+    // innermost enclosing symbol by byte offset (range containment), which
+    // correctly attributes Calls edges to fn/method level even when the
+    // extractor's scope stack only tracked scope-pushing containers (impl, mod).
+    let encloser_index = build_encloser_index(loaded);
+
     for occ in &loaded.refs {
         let scope_opt = scopes.scope(occ.file);
 
@@ -143,12 +150,29 @@ pub fn resolve_edges(loaded: &Loaded, scopes: &ScopeModel) -> Vec<Edge> {
                 snap,
             ));
 
-            // Calls: Symbol(enclosing) → target (only for CallCallee with a known encloser)
+            // Calls: Symbol(enclosing) → target (only for CallCallee).
+            //
+            // Prefer range-based innermost encloser over the extractor-supplied
+            // `enclosing_symbol`, which only reflects scope-pushing frames (impl,
+            // mod, struct, …) and misses plain `function_item` / `AssocFn` bodies.
             if occ.kind == RefKind::CallCallee {
-                if let Some(enc) = occ.enclosing_symbol {
+                let occ_start = loaded.range(occ.range).map(|r| r.start_byte);
+                let file_spans = encloser_index
+                    .get(&occ.file)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let enc = occ_start
+                    .and_then(|b| innermost_enclosing(file_spans, b))
+                    .or(occ.enclosing_symbol);
+
+                if let Some(enc_id) = enc {
+                    // Skip self-edges (callee resolves to the enclosing symbol itself).
+                    if dst == Endpoint::Symbol(enc_id) {
+                        continue;
+                    }
                     edges.push(Edge::new(
                         EdgeKind::Calls,
-                        Endpoint::Symbol(enc),
+                        Endpoint::Symbol(enc_id),
                         dst.clone(),
                         confidence,
                         review_reason.clone(),
@@ -227,6 +251,44 @@ fn build_file_imports(loaded: &Loaded) -> HashMap<Hash, HashMap<String, (String,
     map
 }
 
+/// Build a per-file index of symbol byte spans for range-based encloser lookup.
+///
+/// Returns a map from file id → `Vec<(start_byte, end_byte, sym_id)>`, covering
+/// every symbol whose `def_range` resolves through the range index.  All symbol
+/// kinds are included; the innermost container of a call site is naturally the
+/// enclosing fn/method because its range is smallest and fully nested.
+fn build_encloser_index(loaded: &Loaded) -> HashMap<Hash, Vec<(u32, u32, Hash)>> {
+    let mut map: HashMap<Hash, Vec<(u32, u32, Hash)>> = HashMap::new();
+    for sym in &loaded.symbols {
+        if let Some(r) = loaded.range(sym.def_range) {
+            map.entry(sym.file)
+                .or_default()
+                .push((r.start_byte, r.end_byte, sym.id));
+        }
+    }
+    map
+}
+
+/// Return the id of the innermost symbol whose range contains `byte`.
+///
+/// "Innermost" = largest `start_byte` among all entries with
+/// `start_byte <= byte < end_byte`.  Ties broken by smallest `end_byte`, then
+/// smallest `sym_id` (deterministic).
+///
+/// Returns `None` if no entry contains `byte`.
+fn innermost_enclosing(spans: &[(u32, u32, Hash)], byte: u32) -> Option<Hash> {
+    spans
+        .iter()
+        .filter(|(start, end, _)| *start <= byte && byte < *end)
+        .max_by(|(s1, e1, id1), (s2, e2, id2)| {
+            // Prefer larger start (deeper nesting), then smaller end, then smaller id.
+            s1.cmp(s2)
+                .then_with(|| e2.cmp(e1))
+                .then_with(|| id1.cmp(id2).reverse())
+        })
+        .map(|(_, _, id)| *id)
+}
+
 /// Return `true` if `path` starts with a known external crate prefix or with
 /// `"crate"` does NOT (i.e. `"crate"` prefix ⇒ local).
 fn is_external_path(path: &str) -> bool {
@@ -252,7 +314,7 @@ fn resolve_ref_text(
     file_imports: &HashMap<Hash, HashMap<String, (String, bool)>>,
     kind: RefKind,
 ) -> Vec<(Endpoint, Confidence, Option<String>)> {
-    // Normalise: strip leading `self.` or trailing `()` that extractors sometimes emit.
+    // Normalise: trim leading/trailing whitespace.
     let text = text.trim();
 
     // Detect multi-segment: contains `::` or is `recv.method` style.
@@ -682,6 +744,185 @@ mod tests {
             assert_eq!(
                 e.snapshot, loaded.root,
                 "every edge must carry the snapshot root as its honesty stamp"
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Range-based enclosing-symbol tests (call-graph attribution fix)
+    // -----------------------------------------------------------------------
+
+    /// Build a mini fixture from arbitrary source bytes in a single `src/lib.rs`.
+    fn build_mini_fixture(src: &[u8]) -> (tempfile::TempDir, Loaded, crate::scope::ScopeModel) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).expect("mkdir src");
+        std::fs::write(repo.join("src/lib.rs"), src).expect("write lib.rs");
+
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "user.email", "t@e.com"]);
+        git(&repo, &["config", "user.name", "T"]);
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "i"]);
+
+        let store_path = tmp.path().join("store");
+        let (root, _) =
+            codedb_extract::extract_commit(&repo, "HEAD", &store_path).expect("extract_commit");
+
+        let os = ObjectStore::open(&store_path).expect("open store");
+        let loaded = load_snapshot(&os, root).expect("load_snapshot");
+        let scopes = build_scopes(&loaded);
+
+        (tmp, loaded, scopes)
+    }
+
+    /// Top-level `fn a` calls `fn b` → exactly one Calls edge with src = a, dst = b.
+    ///
+    /// Before the range-refinement fix, `enclosing_symbol` for the call inside a
+    /// top-level `fn` is `None` (no scope-pushing frame), so zero Calls edges are
+    /// emitted.
+    #[test]
+    fn calls_edge_src_is_top_level_fn_not_none() {
+        let (_tmp, loaded, scopes) = build_mini_fixture(b"pub fn a() { b(); }\npub fn b() {}\n");
+        let edges = resolve_edges(&loaded, &scopes);
+
+        let a_sym = loaded
+            .symbols
+            .iter()
+            .find(|s| s.name == "a")
+            .expect("symbol a must exist");
+        let b_sym = loaded
+            .symbols
+            .iter()
+            .find(|s| s.name == "b")
+            .expect("symbol b must exist");
+
+        let calls_edges: Vec<_> = edges.iter().filter(|e| e.kind == EdgeKind::Calls).collect();
+
+        // Must be exactly one Calls edge: a → b.
+        assert_eq!(
+            calls_edges.len(),
+            1,
+            "expected exactly one Calls edge; got: {calls_edges:#?}"
+        );
+        assert_eq!(
+            calls_edges[0].src,
+            Endpoint::Symbol(a_sym.id),
+            "Calls edge src must be `a`, not None or impl id; edge: {:#?}",
+            calls_edges[0]
+        );
+        assert_eq!(
+            calls_edges[0].dst,
+            Endpoint::Symbol(b_sym.id),
+            "Calls edge dst must be `b`; edge: {:#?}",
+            calls_edges[0]
+        );
+    }
+
+    /// A call inside an impl method must be attributed to the method (`connect`),
+    /// not to the impl block (`Client`).
+    ///
+    /// Uses the existing `build_fixture()` fixture where `connect` calls the
+    /// free function `decode()` (bare name, locally resolvable).  Before the
+    /// range-refinement fix, `enclosing_symbol` is the impl block's id.
+    #[test]
+    fn calls_edge_src_is_method_not_impl_block() {
+        // Reuse the standard fixture: connect (AssocFn) calls decode() (Fn).
+        let (_tmp, loaded, scopes) = build_fixture();
+        let edges = resolve_edges(&loaded, &scopes);
+
+        let connect_sym = loaded
+            .symbols
+            .iter()
+            .find(|s| s.name == "connect")
+            .expect("symbol connect must exist");
+        let decode_sym = loaded
+            .symbols
+            .iter()
+            .find(|s| s.name_path == "crate::net::decode")
+            .expect("symbol decode must exist");
+        // Find the impl block symbol (ImplInherent / ImplTrait).
+        let impl_sym = loaded
+            .symbols
+            .iter()
+            .find(|s| {
+                matches!(
+                    s.kind,
+                    codedb_extract::facts::SymbolKind::ImplInherent
+                        | codedb_extract::facts::SymbolKind::ImplTrait
+                )
+            })
+            .expect("impl block symbol must exist");
+
+        let calls_to_decode: Vec<_> = edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Calls && e.dst == Endpoint::Symbol(decode_sym.id))
+            .collect();
+
+        assert!(
+            !calls_to_decode.is_empty(),
+            "expected at least one Calls edge to decode; Calls edges: {:#?}",
+            edges
+                .iter()
+                .filter(|e| e.kind == EdgeKind::Calls)
+                .collect::<Vec<_>>()
+        );
+
+        // The source must be the `connect` method, not the impl block.
+        for e in &calls_to_decode {
+            assert_eq!(
+                e.src,
+                Endpoint::Symbol(connect_sym.id),
+                "Calls edge src must be `connect` (method), not impl block or other; edge: {e:#?}"
+            );
+            assert_ne!(
+                e.src,
+                Endpoint::Symbol(impl_sym.id),
+                "Calls edge must NOT be attributed to the impl block; edge: {e:#?}"
+            );
+        }
+    }
+
+    /// A call inside a `mod fn` must be attributed to the fn (`inner`), not to the mod (`m`).
+    ///
+    /// Before the fix, `enclosing_symbol` for the call is `m`'s id (mod scope frame).
+    #[test]
+    fn calls_edge_src_is_mod_fn_not_mod() {
+        let (_tmp, loaded, scopes) =
+            build_mini_fixture(b"pub mod m { pub fn inner() { super::g(); } }\npub fn g() {}\n");
+        let edges = resolve_edges(&loaded, &scopes);
+
+        let inner_sym = loaded
+            .symbols
+            .iter()
+            .find(|s| s.name == "inner")
+            .expect("symbol inner must exist");
+        let mod_sym = loaded
+            .symbols
+            .iter()
+            .find(|s| s.name == "m" && s.kind == codedb_extract::facts::SymbolKind::Mod)
+            .expect("module m must exist");
+
+        let calls_edges: Vec<_> = edges.iter().filter(|e| e.kind == EdgeKind::Calls).collect();
+
+        // There must be at least one Calls edge (inner → g).
+        assert!(
+            !calls_edges.is_empty(),
+            "expected Calls edges from mod fn; got none"
+        );
+
+        // The source must not be the mod symbol.
+        for e in &calls_edges {
+            assert_ne!(
+                e.src,
+                Endpoint::Symbol(mod_sym.id),
+                "Calls edge src must NOT be the mod `m`; edge: {e:#?}"
+            );
+            // And it must be `inner`.
+            assert_eq!(
+                e.src,
+                Endpoint::Symbol(inner_sym.id),
+                "Calls edge src must be fn `inner`; edge: {e:#?}"
             );
         }
     }

@@ -26,9 +26,9 @@ the method.  Consequently:
 
 - **Probable is rare**: it requires exactly one symbol in the entire snapshot
   whose `name_path` ends in `.method` (via the dot-path check).  In practice most
-  methods are called from within an `impl` block where the extractor records an
-  `enclosing_symbol`, which routes the resolution through the `Calls` edge at
-  the call-site's own confidence level.
+  methods are called from within an `impl` block where the **innermost def_range
+  encloser** (falling back to `enclosing_symbol`) routes the resolution through
+  the `Calls` edge at the call-site's own confidence level.
 - **Method calls often reach Textual**: if `recv.method()` matches zero local
   symbols (external receiver type), the fallback is `External @ Textual`.
 
@@ -39,6 +39,12 @@ The resolver follows `use` imports only one hop.  A re-export chain such as
 `lib.rs` is resolved only if `crate::inner::Foo` appears verbatim in the
 snapshot's `name_path` index.  Re-exported paths that differ from the canonical
 `name_path` are treated as external targets at `Textual`.
+
+## Known structural-v1 simplifications
+
+**(a) Direct recursion produces no Calls self-edge.** `fn f() { f(); }` does not emit a `Calls(f → f)` edge. The resolver guards against self-edges at `resolve.rs:170` (`if dst == Endpoint::Symbol(enc_id) { continue; }`).
+
+**(b) Calls inside const/static/field initializers are attributed to the initializer symbol.** A call inside `const N: u32 = compute();` is attributed `Calls(N → compute)` because the encloser index includes all symbol kinds (functions, consts, statics, type aliases, fields). This is a structural-v1 simplification; a future version may restrict Calls attribution to function bodies only.
 
 ## Syntactic rung constructibility
 
