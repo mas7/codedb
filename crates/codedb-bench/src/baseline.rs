@@ -262,6 +262,25 @@ fn symbol_byte_range(
 }
 
 // ---------------------------------------------------------------------------
+// Budget truncation helper
+// ---------------------------------------------------------------------------
+
+/// Truncate `s` to at most `max_bytes` bytes, retreating to the nearest valid
+/// UTF-8 character boundary so the result is always valid UTF-8.
+///
+/// If `max_bytes >= s.len()` the original string is returned unchanged.
+fn truncate_to_char_boundary(s: &str, max_bytes: usize) -> &str {
+    if max_bytes >= s.len() {
+        return s;
+    }
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+// ---------------------------------------------------------------------------
 // Public: baseline (whole-file arm)
 // ---------------------------------------------------------------------------
 
@@ -317,12 +336,46 @@ pub fn baseline(
         // Would adding this file exceed the budget?
         let mut probe = ranges.clone();
         probe.push(candidate_range.clone());
-        if !ranges.is_empty() && account(&probe) > budget {
-            // Budget exhausted — stop.
+        if account(&probe) > budget {
+            // Adding the full file would exceed the remaining budget.
+            //
+            // Truncate to the leading `remaining_budget * 4` bytes (on a UTF-8
+            // char boundary) so that total_tokens ≤ budget is always guaranteed.
+            // A real reader given a huge top-ranked file reads only the top of it;
+            // force-including an oversized first file would bias the token
+            // criterion toward CodeDB.
+            let current_tokens = account(&ranges);
+            let remaining_budget = budget.saturating_sub(current_tokens);
+            if remaining_budget > 0 {
+                let remaining_bytes = (remaining_budget as usize).saturating_mul(4);
+                let truncated = truncate_to_char_boundary(&content, remaining_bytes);
+                let truncated_len = truncated.len() as u32;
+                ranges.push((file.clone(), (0u32, truncated_len)));
+                items.push(SurfacedItem {
+                    file: file.clone(),
+                    byte_range: (0, truncated_len),
+                    est_tokens: count_tokens(truncated_len),
+                    content: truncated.to_owned(),
+                });
+                surfaced_files.insert(file.clone());
+                // Only include symbols whose full def-range lies within the
+                // truncated read bytes.
+                if let Some(file_id) = snap.ix.path_to_file.get(&file) {
+                    if let Some(entries) = snap.ix.ranges_by_file.get(file_id) {
+                        for entry in entries {
+                            if entry.end <= truncated_len {
+                                if let Some(sym) = snap.ix.symbols.get(&entry.symbol) {
+                                    surfaced_symbols.insert(sym.name_path.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             break;
         }
 
-        // Accept the file.
+        // Accept the full file.
         ranges.push(candidate_range);
         let est = count_tokens(file_len);
         items.push(SurfacedItem {
@@ -451,11 +504,37 @@ pub fn baseline_fn(
             let candidate = (file.clone(), (sym_start, sym_end));
             let mut probe = ranges.clone();
             probe.push(candidate.clone());
-            if !ranges.is_empty() && account(&probe) > budget {
+            if account(&probe) > budget {
+                // Symbol exceeds remaining budget.  Truncate its content to the
+                // leading `remaining_budget * 4` bytes (on a UTF-8 char boundary)
+                // so total_tokens ≤ budget is always guaranteed — even for the
+                // first symbol.
+                let current_tokens = account(&ranges);
+                let remaining_budget = budget.saturating_sub(current_tokens);
+                if remaining_budget > 0 {
+                    let remaining_bytes = (remaining_budget as usize).saturating_mul(4);
+                    let sym_bytes = file_bytes
+                        .get(sym_start as usize..sym_end as usize)
+                        .unwrap_or(&[]);
+                    let sym_full = String::from_utf8_lossy(sym_bytes).into_owned();
+                    let truncated = truncate_to_char_boundary(&sym_full, remaining_bytes);
+                    let truncated_len = truncated.len() as u32;
+                    let trunc_end = sym_start + truncated_len;
+                    ranges.push((file.clone(), (sym_start, trunc_end)));
+                    seen_symbols.insert(hit.name_path.clone());
+                    surfaced_symbols.insert(hit.name_path);
+                    surfaced_files.insert(file.clone());
+                    items.push(SurfacedItem {
+                        file: file.clone(),
+                        byte_range: (sym_start, trunc_end),
+                        est_tokens: count_tokens(truncated_len),
+                        content: truncated.to_owned(),
+                    });
+                }
                 break 'outer;
             }
 
-            // Accept the symbol: materialize content from the cached file bytes.
+            // Accept the full symbol: materialize content from the cached file bytes.
             let content = String::from_utf8_lossy(
                 file_bytes
                     .get(sym_start as usize..sym_end as usize)
@@ -647,6 +726,99 @@ mod tests {
         assert!(
             recall >= 0.5,
             "recall must be ≥ 0.5 for a grep-able task; got {recall}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Test: total_tokens <= budget even when the top-ranked file alone exceeds
+    // -----------------------------------------------------------------------
+
+    /// Guards the I2 truncation fix: previously the `!ranges.is_empty()` guard
+    /// force-included the first file regardless of size, so a huge top-ranked
+    /// file would make total_tokens > budget.
+    #[test]
+    fn baseline_truncates_when_first_file_exceeds_budget() {
+        let (dir, repo) = make_repo();
+
+        // A file larger than budget: 500 repetitions of a searchable term.
+        // 500 × 14 bytes = 7000 bytes ≈ 1750 tokens (budget is 100).
+        let large_content = "use_this_term\n".repeat(500);
+        let budget = 100u32;
+
+        let parent_sha = write_commit(
+            &repo,
+            &[
+                ("src/big.rs", &large_content),
+                ("src/small.rs", "// tiny file\n"),
+            ],
+            "add oversized file",
+        );
+        // Child commit so parent_sha has a proper parent/child relationship.
+        write_commit(&repo, &[("src/small.rs", "// updated\n")], "update");
+
+        let snap = build_parent_snapshot(&repo, &parent_sha).expect("build_parent_snapshot");
+
+        let task = ReplayTask {
+            id: "t".to_owned(),
+            parent: parent_sha.clone(),
+            task_text: "use_this_term".to_owned(),
+            gt_files: BTreeSet::new(),
+            gt_symbols: BTreeSet::new(),
+            test_signal: crate::types::TestSignal::RepoDefault,
+            class: crate::types::TaskClass::Clear,
+            leakage_flag: false,
+        };
+
+        let result =
+            baseline(&repo, &parent_sha, &task, budget, &snap).expect("baseline must not error");
+
+        assert!(
+            result.total_tokens <= budget,
+            "baseline total_tokens {} must not exceed budget {} \
+             even when the top-ranked file alone exceeds budget",
+            result.total_tokens,
+            budget,
+        );
+        // The oversized file must still appear in surfaced_files (just truncated).
+        assert!(
+            result.surfaced_files.contains("src/big.rs"),
+            "truncated file must still appear in surfaced_files; got: {:?}",
+            result.surfaced_files
+        );
+
+        drop(dir);
+    }
+
+    /// Same truncation guarantee for `baseline_fn`: the first symbol must not
+    /// inflate total_tokens above budget even if its body alone exceeds it.
+    #[test]
+    fn baseline_fn_truncates_when_first_symbol_exceeds_budget() {
+        let (_dir, repo, parent_sha, snap) = setup_repo();
+
+        // Budget so small (1 token = 4 bytes) that even the shortest function
+        // body will exceed it.
+        let budget = 1u32;
+
+        let task = ReplayTask {
+            id: "t".to_owned(),
+            parent: parent_sha.clone(),
+            task_text: "authenticate user".to_owned(),
+            gt_files: BTreeSet::new(),
+            gt_symbols: BTreeSet::new(),
+            test_signal: crate::types::TestSignal::RepoDefault,
+            class: crate::types::TaskClass::Clear,
+            leakage_flag: false,
+        };
+
+        let result = baseline_fn(&repo, &parent_sha, &task, budget, &snap)
+            .expect("baseline_fn must not error");
+
+        assert!(
+            result.total_tokens <= budget,
+            "baseline_fn total_tokens {} must not exceed budget {} \
+             even when the first symbol alone exceeds budget",
+            result.total_tokens,
+            budget,
         );
     }
 

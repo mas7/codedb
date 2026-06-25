@@ -109,10 +109,13 @@ pub enum SizeBucket {
 
 impl SizeBucket {
     /// Classify a task by its ground-truth file count.
+    ///
+    /// `0` maps to `Small` (a task with no ground-truth files is at most as
+    /// hard as a single-file task; mapping it to `Large` would be wrong).
     #[must_use]
     pub fn of(gt_file_count: usize) -> Self {
         match gt_file_count {
-            1 => Self::Small,
+            0 | 1 => Self::Small,
             2..=4 => Self::Medium,
             _ => Self::Large,
         }
@@ -126,6 +129,12 @@ impl SizeBucket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn size_bucket_zero_maps_to_small() {
+        // Zero gt-files must not fall through to `_` (Large); it belongs to Small.
+        assert_eq!(SizeBucket::of(0), SizeBucket::Small);
+    }
 
     #[test]
     fn size_bucket_small() {

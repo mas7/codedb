@@ -213,13 +213,14 @@ pub fn connection_surfaced(
 /// index = (state >> 33) % n
 /// ```
 ///
-/// # Empty samples
+/// # Empty / zero-iter input
 ///
-/// Returns `(0.0, 0.0)` when `samples` is empty (documented contract).
+/// Returns `(0.0, 0.0)` when `samples` is empty **or** when `iters == 0`
+/// (documented contract; both guard against an empty `means` slice panic).
 #[must_use]
 pub fn bootstrap_ci(samples: &[f32], iters: usize, seed: u64) -> (f32, f32) {
     let n = samples.len();
-    if n == 0 {
+    if n == 0 || iters == 0 {
         return (0.0, 0.0);
     }
 
@@ -540,6 +541,56 @@ mod tests {
         assert!(!connection_surfaced(&packet, &file_of, &gt, &baseline));
     }
 
+    /// Proves the C1 bug: passing codedb's own surfaced_files as `baseline_read_files`
+    /// causes every item that codedb surfaces to be skipped by condition 2, so the
+    /// metric always returns `false` and the gate can never PASS.
+    ///
+    /// The correct wiring passes `bl.surfaced_files` (the whole-file baseline's read
+    /// set), which does NOT contain `src/b.rs` for a task that only greps into `a.rs`.
+    #[test]
+    fn connection_surfaced_old_wiring_yields_false_new_wiring_yields_true() {
+        let item_file = "src/b.rs";
+        let gt: BTreeSet<String> = [item_file.to_owned()].into_iter().collect();
+
+        // OLD (wrong) wiring: codedb's own surfaced_files contains b.rs.
+        // Condition 2 (`if baseline_read_files.contains(&item.file)`) skips the item.
+        let codedb_surfaced: BTreeSet<String> = [item_file.to_owned()].into_iter().collect();
+
+        // NEW (correct) wiring: baseline only grepped into a.rs (task text had no b.rs terms).
+        let baseline_surfaced: BTreeSet<String> = ["src/a.rs".to_owned()].into_iter().collect();
+
+        let caller_hash = Hash::of(b"caller_fn_in_a");
+        let packet = make_minimal_packet(
+            item_file,
+            vec![EdgeStep {
+                from: caller_hash,
+                kind: EdgeKind::Calls,
+                confidence: Confidence::Exact,
+            }],
+        );
+
+        // caller lives in a.rs → cross-file Calls edge to b.rs.
+        let file_of = |h: &Hash| -> Option<String> {
+            if *h == caller_hash {
+                Some("src/a.rs".to_owned())
+            } else {
+                None
+            }
+        };
+
+        // OLD wiring: b.rs is in codedb's own surfaced_files → condition 2 skips it → false.
+        assert!(
+            !connection_surfaced(&packet, &file_of, &gt, &codedb_surfaced),
+            "OLD wiring (codedb's own surfaced_files contains b.rs) must yield false"
+        );
+
+        // NEW wiring: b.rs is NOT in baseline's surfaced_files → condition 2 passes → true.
+        assert!(
+            connection_surfaced(&packet, &file_of, &gt, &baseline_surfaced),
+            "NEW wiring (baseline's surfaced_files lacks b.rs) must yield true"
+        );
+    }
+
     #[test]
     fn connection_surfaced_false_not_in_gt() {
         // Item file is not in gt_files.
@@ -584,6 +635,13 @@ mod tests {
     #[test]
     fn bootstrap_ci_empty_returns_zeros() {
         let (lo, hi) = bootstrap_ci(&[], 100, 1);
+        assert_eq!((lo, hi), (0.0, 0.0));
+    }
+
+    #[test]
+    fn bootstrap_ci_zero_iters_returns_zeros() {
+        // iters=0 would produce an empty `means` vec → index panic without guard.
+        let (lo, hi) = bootstrap_ci(&[0.1, 0.2, 0.3], 0, 42);
         assert_eq!((lo, hi), (0.0, 0.0));
     }
 

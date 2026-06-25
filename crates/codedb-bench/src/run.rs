@@ -141,12 +141,25 @@ pub fn run_benchmark(
             &codedb.result.items,
         )?;
 
-        // Compute connection_surfaced (codedb arm only).
+        // ----------------------------------------------------------------
+        // Baseline arm  (run BEFORE computing connection_surfaced)
+        // ----------------------------------------------------------------
+        // The whole-file baseline arm is the most conservative reader: it
+        // includes every file that grep matches.  Its surfaced_files is the
+        // correct `baseline_read_files` argument for connection_surfaced.
+        //
+        // C1 bug fix: we must NOT pass codedb.result.surfaced_files here.
+        // Codedb always includes the seeded items' files, so that set contains
+        // every item's file → condition 2 always skips every item → the metric
+        // permanently returns false → the gate can never PASS.
+        let bl = baseline(&cfg.repo, &task.parent, task, cfg.budget, &snap)?;
+
+        // Compute connection_surfaced using the whole-file baseline's read set.
         let conn_surfaced = connection_surfaced(
             &codedb.packet,
             &file_of_symbol,
             &gt.files,
-            &codedb.result.surfaced_files,
+            &bl.surfaced_files,
         );
 
         // Build codedb PerTaskRecord.
@@ -171,11 +184,7 @@ pub fn run_benchmark(
             connection_surfaced: conn_surfaced,
         });
 
-        // ----------------------------------------------------------------
-        // Baseline arm
-        // ----------------------------------------------------------------
-        let bl = baseline(&cfg.repo, &task.parent, task, cfg.budget, &snap)?;
-
+        // Baseline edit stage + PerTaskRecord (bl already computed above).
         let (bl_passed, bl_timed_out) = run_edit_stage(
             &cfg.repo,
             &task.parent,

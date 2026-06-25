@@ -12,12 +12,15 @@
 //!
 //! # Canonicalization
 //!
-//! [`config_hash`] calls `serde_json::to_vec` on the [`GateConfig`].  This is
-//! canonical because:
+//! [`config_hash`] passes `ranking_constants` through [`canonical_json`] before
+//! hashing.  This guarantees key-sorted JSON for every nested object in
+//! `ranking_constants` regardless of the insertion order used by the caller or
+//! the `serde_json/preserve_order` feature flag.  Other fields are canonical
+//! because:
 //! - `serde_json` serializes structs in field-declaration order.
 //! - [`std::collections::BTreeSet`] iterates (and serializes) in sorted order.
-//! - The default `serde_json` map backend is `BTreeMap`, so JSON object keys are
-//!   always emitted in alphabetical order—including [`serde_json::Value`] objects.
+//! - The default `serde_json` map backend (`BTreeMap`) already emits object keys
+//!   in alphabetical order when `preserve_order` is not enabled.
 
 use std::collections::BTreeSet;
 
@@ -95,6 +98,35 @@ pub struct GateConfig {
 }
 
 // ---------------------------------------------------------------------------
+// canonical_json (private helper)
+// ---------------------------------------------------------------------------
+
+/// Recursively rebuild a [`serde_json::Value`] with object keys inserted in
+/// sorted (lexicographic) order at every level.
+///
+/// This ensures a canonical representation independent of the map-insertion
+/// order used by the caller *or* the `serde_json/preserve_order` feature flag.
+/// Arrays are recursed into so that objects nested inside arrays are also
+/// canonicalized.
+fn canonical_json(v: &serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::Object(map) => {
+            let mut sorted = serde_json::Map::new();
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for k in keys {
+                sorted.insert(k.clone(), canonical_json(&map[k]));
+            }
+            serde_json::Value::Object(sorted)
+        }
+        serde_json::Value::Array(arr) => {
+            serde_json::Value::Array(arr.iter().map(canonical_json).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // config_hash
 // ---------------------------------------------------------------------------
 
@@ -103,13 +135,17 @@ pub struct GateConfig {
 /// Canonicality is guaranteed by:
 /// - `serde_json` struct field order (declaration order, stable).
 /// - [`BTreeSet`] sorted iteration.
-/// - The default `serde_json` map backend (`BTreeMap`) emitting object keys in
-///   alphabetical order, including nested [`serde_json::Value`] objects.
+/// - [`canonical_json`] applied to `ranking_constants` so that object-key
+///   insertion order never affects the hash (guards against future use of the
+///   `serde_json/preserve_order` feature).
 ///
 /// The returned [`Hash`] is stable across process restarts for identical configs.
 #[must_use]
 pub fn config_hash(c: &GateConfig) -> Hash {
-    let bytes = serde_json::to_vec(c).expect("GateConfig is always JSON-serializable");
+    // Canonicalize ranking_constants so key insertion order never affects the hash.
+    let mut canonical = c.clone();
+    canonical.ranking_constants = canonical_json(&c.ranking_constants);
+    let bytes = serde_json::to_vec(&canonical).expect("GateConfig is always JSON-serializable");
     Hash::of(&bytes)
 }
 
@@ -258,7 +294,10 @@ fn medium_large_recall(report: &Report, arm: &str) -> f32 {
 ///
 /// 1. `!enough_n` → **Inconclusive** (low sample).
 /// 2. All criteria pass → **Pass**.
-/// 3. `recall_fail_hard || token_fail_hard` → **Fail**.
+/// 3. `recall_fail_hard || token_fail_hard || cheap_wrong` → **Fail**.
+///    `cheap_wrong` fires when `token_pass && !correctness_pass`: a token win
+///    bought by delivering worse-correct edits is a failed benchmark
+///    ("faster wrong answers are failed benchmarks").
 /// 4. Otherwise → **Inconclusive** (directional but in noise).
 #[must_use]
 pub fn evaluate(c: &GateConfig, r: &Report) -> GateDecision {
@@ -424,6 +463,17 @@ pub fn evaluate(c: &GateConfig, r: &Report) -> GateDecision {
         bl.pass_rate,
     ));
 
+    // "Faster wrong answers are failed benchmarks."
+    // A token win bought by worse correctness is a hard fail: the benchmark
+    // must not reward codedb for being cheaper if it causes more test failures.
+    let cheap_wrong = token_pass && !correctness_pass;
+    reasons.push(format!(
+        "{}: cheap_wrong (faster wrong answers are failed benchmarks): \
+         token_pass={token_pass}, correctness_pass={correctness_pass} \
+         → cheap_wrong={cheap_wrong}",
+        if cheap_wrong { "FAIL" } else { "PASS" },
+    ));
+
     // -----------------------------------------------------------------------
     // 6. Medium+Large recall hold (codedb ≥ baseline on heavier tasks)
     // -----------------------------------------------------------------------
@@ -443,7 +493,7 @@ pub fn evaluate(c: &GateConfig, r: &Report) -> GateDecision {
     let outcome =
         if recall_pass && token_pass && connection_pass && correctness_pass && medium_large_hold {
             Outcome::Pass
-        } else if recall_fail_hard || token_fail_hard {
+        } else if recall_fail_hard || token_fail_hard || cheap_wrong {
             Outcome::Fail
         } else {
             Outcome::Inconclusive
@@ -952,6 +1002,106 @@ mod tests {
     // -----------------------------------------------------------------------
     // config_hash: stable + sensitive
     // -----------------------------------------------------------------------
+
+    // -----------------------------------------------------------------------
+    // config_hash: canonical_json independence (I3)
+    // -----------------------------------------------------------------------
+
+    /// Two GateConfigs with identical ranking_constants key-value pairs but
+    /// built with different insertion orders must hash to the same value.
+    ///
+    /// This guards against the `serde_json/preserve_order` feature: without
+    /// `canonical_json`, enabling that feature would change key emission order
+    /// and break the hash invariant.
+    #[test]
+    fn config_hash_equal_for_reordered_ranking_constants() {
+        let sorted_keys = serde_json::json!({
+            "alpha": 1.0,
+            "beta":  2.0,
+            "gamma": 3.0,
+        });
+
+        // Build a map with reverse-insertion order.  With `preserve_order` ON
+        // this would serialize as {"gamma":…,"beta":…,"alpha":…}; with it OFF
+        // BTreeMap already sorts, but canonical_json guarantees the hash either way.
+        let reverse_order = {
+            let mut m = serde_json::Map::new();
+            m.insert("gamma".to_owned(), serde_json::json!(3.0));
+            m.insert("beta".to_owned(), serde_json::json!(2.0));
+            m.insert("alpha".to_owned(), serde_json::json!(1.0));
+            serde_json::Value::Object(m)
+        };
+
+        let mut cfg_sorted = base_config();
+        cfg_sorted.ranking_constants = sorted_keys;
+
+        let mut cfg_reversed = base_config();
+        cfg_reversed.ranking_constants = reverse_order;
+
+        assert_eq!(
+            config_hash(&cfg_sorted).to_string(),
+            config_hash(&cfg_reversed).to_string(),
+            "config_hash must be equal for configs with same key-values but different insertion order"
+        );
+    }
+
+    #[test]
+    fn config_hash_different_for_changed_ranking_value() {
+        let mut cfg_a = base_config();
+        cfg_a.ranking_constants = serde_json::json!({ "alpha": 1.0 });
+
+        let mut cfg_b = base_config();
+        cfg_b.ranking_constants = serde_json::json!({ "alpha": 2.0 });
+
+        assert_ne!(
+            config_hash(&cfg_a).to_string(),
+            config_hash(&cfg_b).to_string(),
+            "config_hash must differ when ranking_constants values change"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // evaluate: cheap_wrong → Fail (M5)
+    // -----------------------------------------------------------------------
+
+    /// A token win paired with worse correctness (pass_rate regression) must be
+    /// a hard Fail, not Inconclusive.  "Faster wrong answers are failed benchmarks."
+    #[test]
+    fn evaluate_cheap_wrong_is_fail() {
+        // cd: recall great, tokens great (200 < 0.50 * 1000), but pass_rate WORSE.
+        // → token_pass=true, correctness_pass=false → cheap_wrong=true → Fail.
+        let mut overall = BTreeMap::new();
+        overall.insert(
+            "codedb".to_owned(),
+            make_agg("codedb", 0.9, (0.7, 1.0), 200.0, Some(200.0), 0.5, 10),
+        );
+        overall.insert(
+            "baseline".to_owned(),
+            make_agg("baseline", 0.6, (0.5, 0.7), 800.0, Some(1000.0), 0.8, 10),
+        );
+
+        let report = Report {
+            tokenizer_id: "chars/4".to_owned(),
+            by_bucket: BTreeMap::new(),
+            overall,
+            per_task: vec![],
+            gate_config_hash: None,
+        };
+
+        let config = base_config();
+        let decision = evaluate(&config, &report);
+        assert_eq!(
+            decision.outcome,
+            Outcome::Fail,
+            "token win with worse correctness must be Fail (cheap_wrong); reasons: {:?}",
+            decision.reasons
+        );
+        let combined = decision.reasons.join("\n");
+        assert!(
+            combined.contains("cheap_wrong=true"),
+            "reasons must mention cheap_wrong=true; got:\n{combined}"
+        );
+    }
 
     #[test]
     fn config_hash_is_stable() {
