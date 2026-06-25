@@ -9,6 +9,7 @@ pub mod ground_truth;
 pub mod metrics;
 pub mod replay;
 pub mod report;
+pub mod run;
 pub mod snapshot;
 pub mod tokens;
 pub mod types;

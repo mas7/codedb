@@ -27,6 +27,11 @@ pub trait EditorModel {
     ///
     /// Returns [`BenchError`] if the model call fails.
     fn edit(&self, prompt: &str) -> Result<String, BenchError>;
+
+    /// A short identifier for this editor model, used to stamp the benchmark report.
+    ///
+    /// Must be stable and deterministic (same binary → same id).
+    fn id(&self) -> String;
 }
 
 // ---------------------------------------------------------------------------
@@ -52,6 +57,10 @@ impl MockEditor {
 impl EditorModel for MockEditor {
     fn edit(&self, _prompt: &str) -> Result<String, BenchError> {
         Ok(self.patch.clone())
+    }
+
+    fn id(&self) -> String {
+        "mock".to_owned()
     }
 }
 
