@@ -12,6 +12,7 @@ codedb-query = { path = "../codedb-query" }
 codedb-context = { path = "../codedb-context" }
 serde.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

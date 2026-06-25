@@ -2,5 +2,6 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+pub mod replay;
 pub mod tokens;
 pub mod types;
