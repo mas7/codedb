@@ -12,11 +12,16 @@ path = "src/main.rs"
 codedb-store = { path = "../codedb-store" }
 codedb-extract = { path = "../codedb-extract" }
 codedb-resolve = { path = "../codedb-resolve" }
+codedb-query = { path = "../codedb-query" }
 clap.workspace = true
 anyhow.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+serde_json.workspace = true
+codedb-extract = { path = "../codedb-extract" }
+codedb-resolve = { path = "../codedb-resolve" }
 
 [lints]
 workspace = true

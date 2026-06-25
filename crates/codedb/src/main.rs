@@ -2,8 +2,13 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 #![forbid(unsafe_code)]
 use anyhow::Context;
-use clap::{Parser, Subcommand};
-use codedb_resolve::{resolve_snapshot, ResolveOpts};
+use clap::{Parser, Subcommand, ValueEnum};
+use codedb_query::{
+    index::Indexes,
+    query::{callees, callers, imports, references, symbol_at, tests_for},
+    result::{QueryOpts, Scope, SymbolRef},
+};
+use codedb_resolve::{resolve_snapshot, Confidence, ResolveOpts};
 use codedb_store::{gc, read_current, Manifest, ObjectStore, Snapshot};
 use std::path::PathBuf;
 
@@ -44,6 +49,69 @@ enum Cmd {
         #[arg(long, default_value_t = 2)]
         test_depth: usize,
     },
+    /// Query the current snapshot.
+    Query {
+        /// The kind of query to run.
+        kind: QueryKind,
+        /// The store directory.
+        store: PathBuf,
+        /// Source file path (used by symbol-at and imports).
+        #[arg(long)]
+        file: Option<String>,
+        /// Byte offset within the file (used by symbol-at).
+        #[arg(long)]
+        byte: Option<u32>,
+        /// Fully-qualified symbol name path (used by references, callers, callees, tests-for).
+        #[arg(long)]
+        symbol: Option<String>,
+        /// Minimum confidence level to include in results.
+        #[arg(long, default_value = "textual")]
+        min_confidence: ConfidenceArg,
+        /// Maximum number of results to return.
+        #[arg(long, default_value_t = 1000)]
+        limit: usize,
+    },
+}
+
+/// The kind of query to run.
+#[derive(Clone, Debug, ValueEnum)]
+enum QueryKind {
+    /// Find the innermost symbol at a byte offset in a file.
+    SymbolAt,
+    /// Find all references to a symbol.
+    References,
+    /// Find all callers of a symbol.
+    Callers,
+    /// Find all callees of a symbol.
+    Callees,
+    /// Find all imports in a file.
+    Imports,
+    /// Find all tests covering a symbol.
+    TestsFor,
+}
+
+/// Confidence level for CLI argument parsing.
+#[derive(Clone, Debug, ValueEnum)]
+enum ConfidenceArg {
+    /// Only exact (fully resolved) matches.
+    Exact,
+    /// Probable and above.
+    Probable,
+    /// Syntactic and above.
+    Syntactic,
+    /// All matches including textual.
+    Textual,
+}
+
+impl From<ConfidenceArg> for Confidence {
+    fn from(c: ConfidenceArg) -> Confidence {
+        match c {
+            ConfidenceArg::Exact => Confidence::Exact,
+            ConfidenceArg::Probable => Confidence::Probable,
+            ConfidenceArg::Syntactic => Confidence::Syntactic,
+            ConfidenceArg::Textual => Confidence::Textual,
+        }
+    }
 }
 
 fn main() -> anyhow::Result<()> {
@@ -103,6 +171,76 @@ fn main() -> anyhow::Result<()> {
                 println!("{line}");
             }
         }
+        Cmd::Query {
+            kind,
+            store,
+            file,
+            byte,
+            symbol,
+            min_confidence,
+            limit,
+        } => {
+            let os = ObjectStore::open(&store)
+                .with_context(|| format!("open store {}", store.display()))?;
+            let root = read_current(&store)
+                .with_context(|| format!("read current snapshot in {}", store.display()))?;
+            let ix = Indexes::build(&os, root).with_context(|| "build indexes")?;
+
+            let opts = QueryOpts {
+                confidence_floor: min_confidence.into(),
+                limit,
+                scope: Scope::WholeRepo,
+            };
+
+            let json = match kind {
+                QueryKind::SymbolAt => {
+                    let f = file
+                        .as_deref()
+                        .ok_or_else(|| anyhow::anyhow!("--file is required for symbol-at"))?;
+                    let b =
+                        byte.ok_or_else(|| anyhow::anyhow!("--byte is required for symbol-at"))?;
+                    let result = symbol_at(&ix, f, b);
+                    serde_json::to_string_pretty(&result)?
+                }
+                QueryKind::References => {
+                    let sym = symbol_ref_from_arg(&symbol)?;
+                    let result = references(&ix, &sym, &opts);
+                    serde_json::to_string_pretty(&result)?
+                }
+                QueryKind::Callers => {
+                    let sym = symbol_ref_from_arg(&symbol)?;
+                    let result = callers(&ix, &sym, &opts);
+                    serde_json::to_string_pretty(&result)?
+                }
+                QueryKind::Callees => {
+                    let sym = symbol_ref_from_arg(&symbol)?;
+                    let result = callees(&ix, &sym, &opts);
+                    serde_json::to_string_pretty(&result)?
+                }
+                QueryKind::Imports => {
+                    let f = file
+                        .as_deref()
+                        .ok_or_else(|| anyhow::anyhow!("--file is required for imports"))?;
+                    let result = imports(&ix, f, &opts);
+                    serde_json::to_string_pretty(&result)?
+                }
+                QueryKind::TestsFor => {
+                    let sym = symbol_ref_from_arg(&symbol)?;
+                    let result = tests_for(&ix, &sym, &opts);
+                    serde_json::to_string_pretty(&result)?
+                }
+            };
+
+            println!("{json}");
+        }
     }
     Ok(())
+}
+
+/// Parse a `--symbol` CLI argument into a [`SymbolRef::NamePath`].
+fn symbol_ref_from_arg(symbol: &Option<String>) -> anyhow::Result<SymbolRef> {
+    let s = symbol
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("--symbol is required for this query kind"))?;
+    Ok(SymbolRef::NamePath(s.to_owned()))
 }

@@ -4,6 +4,7 @@ members = [
     "crates/codedb-store",
     "crates/codedb-extract",
     "crates/codedb-resolve",
+    "crates/codedb-query",
     "crates/codedb",
 ]
 
@@ -18,6 +19,7 @@ blake3 = "1"
 tree-sitter = "0.26"
 tree-sitter-rust = "0.24"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 postcard = { version = "1", features = ["use-std"] }
 thiserror = "1"
 clap = { version = "4", features = ["derive"] }
