@@ -10,7 +10,7 @@ repository = "local"
 
 [workspace.dependencies]
 blake3 = "1"
-tree-sitter = "0.24"
+tree-sitter = "0.26"
 tree-sitter-rust = "0.24"
 serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", features = ["use-std"] }
