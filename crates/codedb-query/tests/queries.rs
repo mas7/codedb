@@ -42,13 +42,16 @@ fn build_fixture() -> (tempfile::TempDir, ObjectStore, codedb_store::Hash, Strin
 
     std::fs::create_dir_all(repo.join("src")).expect("mkdir src");
     std::fs::write(repo.join("src/lib.rs"), b"pub mod net;\n").expect("write lib.rs");
+    // Use a free function call (`decode()`) so the resolver can attribute it to
+    // a known local symbol, enabling the symmetry test to assert a concrete
+    // callee rather than relying on an unresolved receiver call (`self.decode()`).
     std::fs::write(
         repo.join("src/net.rs"),
         b"pub struct Client;\n\
           impl Client {\n\
-              pub fn connect(&self) -> bool { self.decode(); true }\n\
-              pub fn decode(&self) -> Vec<u8> { vec![] }\n\
-          }\n",
+              pub fn connect(&self) -> bool { decode(); true }\n\
+          }\n\
+          pub fn decode() -> Vec<u8> { vec![] }\n",
     )
     .expect("write net.rs");
 
@@ -100,48 +103,58 @@ fn adjacency_symmetry_connect_decode() {
 
     let callees_of_connect = callees(&ix, &SymbolRef::NamePath("connect".to_owned()), &opts);
 
-    // If the resolver emitted no Calls edges at all (extractor limitation on
-    // this simple synthetic fixture), skip the symmetry check — there is nothing
-    // to verify.
-    if callees_of_connect.items.is_empty() {
-        return;
-    }
+    // After the range-based encloser fix, the resolver correctly attributes the
+    // `decode()` call inside `connect` to the `connect` method (not the impl
+    // block).  This means callees(connect) must be non-empty and must include
+    // `decode`.
+    assert!(
+        !callees_of_connect.items.is_empty(),
+        "callees(connect) must be non-empty after range-based call-graph fix; \
+         got empty result — Calls edges are not being attributed to the method"
+    );
 
     // Find decode in callees(connect).
     let decode_callee = callees_of_connect
         .items
         .iter()
-        .find(|e| e.other_name_path.contains("decode"));
+        .find(|e| e.other_name_path.contains("decode"))
+        .unwrap_or_else(|| {
+            panic!(
+                "callees(connect) must include decode; actual callees: {:?}",
+                callees_of_connect
+                    .items
+                    .iter()
+                    .map(|e| &e.other_name_path)
+                    .collect::<Vec<_>>()
+            )
+        });
 
-    // If decode is in callees(connect), callers(decode) must include connect
-    // at the SAME confidence.
-    if let Some(callee_edge) = decode_callee {
-        let callers_of_decode = callers(&ix, &SymbolRef::NamePath("decode".to_owned()), &opts);
+    // callers(decode) must include connect at the SAME confidence (symmetry).
+    let callers_of_decode = callers(&ix, &SymbolRef::NamePath("decode".to_owned()), &opts);
 
-        let connect_caller = callers_of_decode
+    let connect_caller = callers_of_decode
+        .items
+        .iter()
+        .find(|e| e.other_name_path.contains("connect"));
+
+    assert!(
+        connect_caller.is_some(),
+        "callees(connect) contains decode but callers(decode) does not contain connect; \
+         callers: {:?}",
+        callers_of_decode
             .items
             .iter()
-            .find(|e| e.other_name_path.contains("connect"));
+            .map(|e| &e.other_name_path)
+            .collect::<Vec<_>>()
+    );
 
-        assert!(
-            connect_caller.is_some(),
-            "callees(connect) contains decode but callers(decode) does not contain connect; \
-             callers: {:?}",
-            callers_of_decode
-                .items
-                .iter()
-                .map(|e| &e.other_name_path)
-                .collect::<Vec<_>>()
-        );
-
-        // Verify same confidence.
-        let caller_edge = connect_caller.expect("found above");
-        assert_eq!(
-            callee_edge.confidence, caller_edge.confidence,
-            "callees(connect→decode) confidence {:?} != callers(decode←connect) confidence {:?}",
-            callee_edge.confidence, caller_edge.confidence
-        );
-    }
+    // Verify same confidence.
+    let caller_edge = connect_caller.expect("found above");
+    assert_eq!(
+        decode_callee.confidence, caller_edge.confidence,
+        "callees(connect→decode) confidence {:?} != callers(decode←connect) confidence {:?}",
+        decode_callee.confidence, caller_edge.confidence
+    );
 }
 
 // ---------------------------------------------------------------------------
