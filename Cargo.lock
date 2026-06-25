@@ -227,6 +227,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "codedb-query"
+version = "0.1.0"
+dependencies = [
+ "codedb-extract",
+ "codedb-resolve",
+ "codedb-store",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "codedb-resolve"
 version = "0.1.0"
 dependencies = [
