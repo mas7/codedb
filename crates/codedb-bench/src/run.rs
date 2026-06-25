@@ -1,0 +1,326 @@
+//! Top-level benchmark orchestration: Task 6 (`codedb bench run`).
+//!
+//! [`run_benchmark`] drives the full pipeline:
+//!
+//! 1. Select commits → build replay tasks (newest-first, stop at `max_tasks`).
+//! 2. For each task: build the parent snapshot, derive ground truth, run all
+//!    three arms (codedb, baseline, baseline-fn), run the edit stage `seeds`
+//!    times per arm, build [`PerTaskRecord`]s.
+//! 3. Aggregate all records into a [`Report`], write JSON to `out_dir`, return.
+//!
+//! No wall-clock timestamps are emitted to the report so the JSON is
+//! byte-identical across two runs on the same inputs.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
+
+use crate::baseline::{baseline, baseline_fn};
+use crate::codedb_arm::codedb_arm;
+use crate::edit_stage::{apply_and_test, render_prompt, EditorModel};
+use crate::ground_truth::ground_truth;
+use crate::metrics::{connection_surfaced, ordered_files, recall_at_k};
+use crate::replay::{build_task, selected_commits, BenchError};
+use crate::report::{aggregate, write_json, PerTaskRecord, Report};
+use crate::snapshot::build_parent_snapshot;
+use crate::types::{SizeBucket, SurfacedItem};
+use codedb_store::Hash;
+
+// ---------------------------------------------------------------------------
+// RunConfig
+// ---------------------------------------------------------------------------
+
+/// Configuration for a single benchmark run.
+pub struct RunConfig {
+    /// Path to the git repository to benchmark against.
+    pub repo: std::path::PathBuf,
+    /// Maximum number of in-scope replay tasks to evaluate.
+    pub max_tasks: usize,
+    /// Token budget passed to the context arm and baseline arms.
+    pub budget: u32,
+    /// Number of edit-stage trials per (task, arm) pair.
+    ///
+    /// Majority-vote determines `passed` (with `seeds=1`, the single trial decides).
+    pub seeds: u32,
+    /// Wall-clock timeout for each `cargo test` invocation.
+    pub test_timeout: Duration,
+}
+
+// ---------------------------------------------------------------------------
+// run_benchmark
+// ---------------------------------------------------------------------------
+
+/// Run the full Phase 06 benchmark and return the aggregated [`Report`].
+///
+/// ## Algorithm
+///
+/// 1. Call [`selected_commits`] to get up to `cfg.max_tasks * 4` candidate
+///    SHAs newest-first, then [`build_task`] each; keep the first `cfg.max_tasks`
+///    `Some(..)` results (preserves newest-first order).
+///
+/// 2. For each task:
+///    - Build the parent snapshot once (shared across arms).
+///    - Derive [`GroundTruth`][crate::ground_truth::GroundTruth] (`gt`).
+///    - Run the codedb arm → `codedb_result` + `codedb_packet`.
+///    - Run the baseline and baseline-fn arms.
+///    - For each arm, run the edit stage `cfg.seeds` times:
+///      `render_prompt → editor.edit → apply_and_test`.
+///      Majority-vote on `passed`; `timed_out = any seed timed out`.
+///    - Build one [`PerTaskRecord`] per arm.
+///
+/// 3. [`aggregate`] all records, [`write_json`] to `out_dir`, return the report.
+///
+/// ## Reproducibility
+///
+/// No wall-clock timestamps are included in the report.  The same inputs and
+/// `cfg` produce byte-identical `report.json` / `per_task.json`.
+///
+/// # Errors
+///
+/// Returns [`BenchError`] for git subprocess, I/O, or store failures.
+pub fn run_benchmark(
+    cfg: &RunConfig,
+    editor: &dyn EditorModel,
+    out_dir: &Path,
+) -> Result<Report, BenchError> {
+    // -----------------------------------------------------------------------
+    // Step 1: collect tasks
+    // -----------------------------------------------------------------------
+    // Over-sample by 4× to account for out-of-scope commits.
+    let candidate_shas = selected_commits(&cfg.repo, cfg.max_tasks.saturating_mul(4))?;
+
+    let mut tasks = Vec::with_capacity(cfg.max_tasks);
+    for sha in &candidate_shas {
+        if tasks.len() >= cfg.max_tasks {
+            break;
+        }
+        match build_task(&cfg.repo, sha)? {
+            Some(task) => tasks.push(task),
+            None => continue,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Step 2: per-task evaluation
+    // -----------------------------------------------------------------------
+    let mut records: Vec<PerTaskRecord> = Vec::new();
+
+    for task in &tasks {
+        // Build the parent snapshot once; shared by all arms for this task.
+        let snap = build_parent_snapshot(&cfg.repo, &task.parent)?;
+
+        // Derive ground truth (fills gt.files and gt.symbols).
+        let gt = ground_truth(&cfg.repo, task, &snap)?;
+
+        // ----------------------------------------------------------------
+        // Codedb arm
+        // ----------------------------------------------------------------
+        let codedb = codedb_arm(&cfg.repo, &task.parent, task, cfg.budget)?;
+
+        // Build the file_of_symbol closure over the snapshot's indexes.
+        // SymbolFact.file is the file-id Hash; files[file_id].path is the
+        // repo-relative path string.
+        let file_of_symbol = |h: &Hash| -> Option<String> {
+            snap.ix
+                .symbols
+                .get(h)
+                .and_then(|sym| snap.ix.files.get(&sym.file))
+                .map(|f| f.path.clone())
+        };
+
+        // Edit stage for codedb arm.
+        let (codedb_passed, codedb_timed_out) = run_edit_stage(
+            &cfg.repo,
+            &task.parent,
+            &task.test_signal,
+            cfg.seeds,
+            cfg.test_timeout,
+            editor,
+            &task.task_text,
+            &codedb.result.items,
+        )?;
+
+        // ----------------------------------------------------------------
+        // Baseline arm  (run BEFORE computing connection_surfaced)
+        // ----------------------------------------------------------------
+        // The whole-file baseline arm is the most conservative reader: it
+        // includes every file that grep matches.  Its surfaced_files is the
+        // correct `baseline_read_files` argument for connection_surfaced.
+        //
+        // C1 bug fix: we must NOT pass codedb.result.surfaced_files here.
+        // Codedb always includes the seeded items' files, so that set contains
+        // every item's file → condition 2 always skips every item → the metric
+        // permanently returns false → the gate can never PASS.
+        let bl = baseline(&cfg.repo, &task.parent, task, cfg.budget, &snap)?;
+
+        // Compute connection_surfaced using the whole-file baseline's read set.
+        let conn_surfaced = connection_surfaced(
+            &codedb.packet,
+            &file_of_symbol,
+            &gt.files,
+            &bl.surfaced_files,
+        );
+
+        // Build codedb PerTaskRecord.
+        let codedb_files_ordered = ordered_files(&codedb.result.items);
+        let gt_symbols_str: BTreeSet<String> = gt.symbols.clone();
+        let codedb_symbols_ordered: Vec<String> =
+            codedb.result.surfaced_symbols.iter().cloned().collect();
+
+        records.push(PerTaskRecord {
+            task_id: task.id.clone(),
+            bucket: SizeBucket::of(task.gt_files.len()),
+            class: task.class,
+            arm: "codedb".to_owned(),
+            total_tokens: codedb.result.total_tokens,
+            recall_k_files: recall_at_k(&codedb_files_ordered, &gt.files, usize::MAX),
+            recall_5_files: recall_at_k(&codedb_files_ordered, &gt.files, 5),
+            recall_10_files: recall_at_k(&codedb_files_ordered, &gt.files, 10),
+            recall_20_files: recall_at_k(&codedb_files_ordered, &gt.files, 20),
+            recall_k_symbols: recall_at_k(&codedb_symbols_ordered, &gt_symbols_str, usize::MAX),
+            passed: codedb_passed,
+            timed_out: codedb_timed_out,
+            connection_surfaced: conn_surfaced,
+        });
+
+        // Baseline edit stage + PerTaskRecord (bl already computed above).
+        let (bl_passed, bl_timed_out) = run_edit_stage(
+            &cfg.repo,
+            &task.parent,
+            &task.test_signal,
+            cfg.seeds,
+            cfg.test_timeout,
+            editor,
+            &task.task_text,
+            &bl.items,
+        )?;
+
+        let bl_files_ordered = ordered_files(&bl.items);
+        let bl_symbols_ordered: Vec<String> = bl.surfaced_symbols.iter().cloned().collect();
+        records.push(PerTaskRecord {
+            task_id: task.id.clone(),
+            bucket: SizeBucket::of(task.gt_files.len()),
+            class: task.class,
+            arm: "baseline".to_owned(),
+            total_tokens: bl.total_tokens,
+            recall_k_files: recall_at_k(&bl_files_ordered, &gt.files, usize::MAX),
+            recall_5_files: recall_at_k(&bl_files_ordered, &gt.files, 5),
+            recall_10_files: recall_at_k(&bl_files_ordered, &gt.files, 10),
+            recall_20_files: recall_at_k(&bl_files_ordered, &gt.files, 20),
+            recall_k_symbols: recall_at_k(&bl_symbols_ordered, &gt_symbols_str, usize::MAX),
+            passed: bl_passed,
+            timed_out: bl_timed_out,
+            connection_surfaced: false,
+        });
+
+        // ----------------------------------------------------------------
+        // Baseline-fn arm
+        // ----------------------------------------------------------------
+        let bl_fn = baseline_fn(&cfg.repo, &task.parent, task, cfg.budget, &snap)?;
+
+        let (blfn_passed, blfn_timed_out) = run_edit_stage(
+            &cfg.repo,
+            &task.parent,
+            &task.test_signal,
+            cfg.seeds,
+            cfg.test_timeout,
+            editor,
+            &task.task_text,
+            &bl_fn.items,
+        )?;
+
+        let blfn_files_ordered = ordered_files(&bl_fn.items);
+        let blfn_symbols_ordered: Vec<String> = bl_fn.surfaced_symbols.iter().cloned().collect();
+        records.push(PerTaskRecord {
+            task_id: task.id.clone(),
+            bucket: SizeBucket::of(task.gt_files.len()),
+            class: task.class,
+            arm: "baseline-fn".to_owned(),
+            total_tokens: bl_fn.total_tokens,
+            recall_k_files: recall_at_k(&blfn_files_ordered, &gt.files, usize::MAX),
+            recall_5_files: recall_at_k(&blfn_files_ordered, &gt.files, 5),
+            recall_10_files: recall_at_k(&blfn_files_ordered, &gt.files, 10),
+            recall_20_files: recall_at_k(&blfn_files_ordered, &gt.files, 20),
+            recall_k_symbols: recall_at_k(&blfn_symbols_ordered, &gt_symbols_str, usize::MAX),
+            passed: blfn_passed,
+            timed_out: blfn_timed_out,
+            connection_surfaced: false,
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // Step 3: aggregate + write
+    // -----------------------------------------------------------------------
+    // Fixed CI seed: 0xC0DEDB.
+    let report = aggregate(&records, 0x00C0_DEDB);
+    write_json(&report, out_dir).map_err(BenchError::Io)?;
+
+    Ok(report)
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+/// Run the edit stage `seeds` times for one (task, arm) pair.
+///
+/// Returns `(passed, timed_out)` where:
+/// - `passed` = majority vote among seeds (`> seeds/2` passed; with seeds=1, =
+///   that single run).
+/// - `timed_out` = any seed was killed by the timeout.
+#[allow(clippy::too_many_arguments)]
+fn run_edit_stage(
+    repo: &Path,
+    parent_sha: &str,
+    test_signal: &crate::types::TestSignal,
+    seeds: u32,
+    timeout: Duration,
+    editor: &dyn EditorModel,
+    task_text: &str,
+    items: &[SurfacedItem],
+) -> Result<(bool, bool), BenchError> {
+    let prompt = render_prompt(task_text, items);
+
+    let mut pass_count: u32 = 0;
+    let mut any_timed_out = false;
+
+    for _ in 0..seeds.max(1) {
+        let patch = editor.edit(&prompt)?;
+        let outcome = apply_and_test(repo, parent_sha, &patch, test_signal, timeout)?;
+        if outcome.passed {
+            pass_count += 1;
+        }
+        if outcome.timed_out {
+            any_timed_out = true;
+        }
+    }
+
+    // Majority vote: strictly more than half the seeds must pass.
+    let passed = pass_count > seeds / 2;
+    Ok((passed, any_timed_out))
+}
+
+/// Get the HEAD SHA of `repo` (used to stamp run-level pins in report headers).
+///
+/// Returns an empty string on failure rather than propagating an error, since
+/// this is purely informational.
+#[must_use]
+pub fn repo_head_sha(repo: &Path) -> String {
+    Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()
+        .and_then(|o| {
+            if o.status.success() {
+                String::from_utf8(o.stdout)
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default()
+}

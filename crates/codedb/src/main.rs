@@ -3,6 +3,11 @@
 #![forbid(unsafe_code)]
 use anyhow::Context;
 use clap::{Parser, Subcommand, ValueEnum};
+use codedb_bench::{
+    edit_stage::MockEditor,
+    gate::{assert_preregistration_immutable, assert_split_honored, evaluate, GateConfig, Outcome},
+    run::{repo_head_sha, run_benchmark, RunConfig},
+};
 use codedb_context::context::context_for_task;
 use codedb_context::packet::TaskRequest;
 use codedb_query::{
@@ -13,6 +18,7 @@ use codedb_query::{
 use codedb_resolve::{resolve_snapshot, Confidence, ResolveOpts};
 use codedb_store::{gc, read_current, Manifest, ObjectStore, Snapshot};
 use std::path::PathBuf;
+use std::time::Duration;
 
 #[derive(Parser)]
 #[command(name = "codedb", version)]
@@ -92,6 +98,63 @@ enum Cmd {
         /// Minimum edge confidence to traverse.
         #[arg(long, default_value = "probable")]
         min_confidence: ConfidenceArg,
+    },
+    /// Run or evaluate the Phase 06 git-replay benchmark.
+    Bench {
+        #[command(subcommand)]
+        bench_cmd: BenchCmd,
+    },
+    /// Phase 07 gate evaluator: apply a frozen decision rule to a benchmark report.
+    Gate {
+        #[command(subcommand)]
+        gate_cmd: GateCmd,
+    },
+}
+
+/// Phase 07 gate sub-commands.
+#[derive(Subcommand)]
+enum GateCmd {
+    /// Evaluate a benchmark report against a pre-registered gate config.
+    ///
+    /// Runs the anti-gaming asserts first (split honoring + preregistration
+    /// immutability).  Prints outcome and per-criterion reasons.
+    /// Exits 0 for Pass, non-zero for Fail or Inconclusive (CI-usable).
+    Eval {
+        /// Path to the gate config JSON file.
+        #[arg(long)]
+        config: std::path::PathBuf,
+        /// Path to the benchmark report JSON file.
+        #[arg(long)]
+        report: std::path::PathBuf,
+    },
+}
+
+/// Phase 06 benchmark sub-commands.
+#[derive(Subcommand)]
+enum BenchCmd {
+    /// Run the benchmark against a repository and write results to --out.
+    Run {
+        /// The git repository to benchmark.
+        #[arg(long)]
+        repo: PathBuf,
+        /// Maximum number of replay tasks to evaluate (`all` = no limit, capped at 10 000).
+        #[arg(long, default_value = "20")]
+        tasks: String,
+        /// Token budget for the context arm and baseline arms.
+        #[arg(long, default_value_t = 4000)]
+        budget: u32,
+        /// Editor model to use (`mock` = no-op patch, for smoke testing).
+        #[arg(long, default_value = "mock")]
+        editor: String,
+        /// Output directory for `report.json` and `per_task.json`.
+        #[arg(long, default_value = "bench-out")]
+        out: PathBuf,
+        /// Number of edit-stage seeds per (task, arm) pair (majority vote).
+        #[arg(long, default_value_t = 1)]
+        seeds: u32,
+        /// `cargo test` timeout in seconds per seed.
+        #[arg(long, default_value_t = 120)]
+        test_timeout_secs: u64,
     },
 }
 
@@ -258,6 +321,99 @@ fn main() -> anyhow::Result<()> {
 
             println!("{json}");
         }
+        Cmd::Bench { bench_cmd } => match bench_cmd {
+            BenchCmd::Run {
+                repo,
+                tasks,
+                budget,
+                editor,
+                out,
+                seeds,
+                test_timeout_secs,
+            } => {
+                // Parse --tasks: "all" → 10_000, otherwise parse as usize.
+                let max_tasks: usize = if tasks.eq_ignore_ascii_case("all") {
+                    10_000
+                } else {
+                    tasks.parse::<usize>().with_context(|| {
+                        format!("--tasks must be a number or 'all', got '{tasks}'")
+                    })?
+                };
+
+                // Resolve editor model.
+                let mock_editor;
+                let editor_dyn: &dyn codedb_bench::edit_stage::EditorModel = match editor.as_str() {
+                    "mock" => {
+                        mock_editor = MockEditor::returning("");
+                        &mock_editor
+                    }
+                    other => {
+                        anyhow::bail!("unknown --editor '{}' (supported: mock)", other);
+                    }
+                };
+
+                let cfg = RunConfig {
+                    repo: repo.clone(),
+                    max_tasks,
+                    budget,
+                    seeds,
+                    test_timeout: Duration::from_secs(test_timeout_secs),
+                };
+
+                let report = run_benchmark(&cfg, editor_dyn, &out)
+                    .with_context(|| format!("bench run failed for repo {}", repo.display()))?;
+
+                // Print run pins.
+                let head = repo_head_sha(&repo);
+                println!(
+                    "repo HEAD:  {}",
+                    if head.is_empty() { "(unknown)" } else { &head }
+                );
+                println!("budget:     {budget}");
+                println!("max_tasks:  {max_tasks}");
+                println!("seeds:      {seeds}");
+                println!("editor:     {}", editor_dyn.id());
+                println!();
+
+                // Print the table.
+                println!("{}", codedb_bench::report::render_table(&report));
+                println!("report written to: {}", out.display());
+            }
+        },
+        Cmd::Gate { gate_cmd } => match gate_cmd {
+            GateCmd::Eval { config, report } => {
+                let config_bytes = std::fs::read(&config)
+                    .with_context(|| format!("read gate config {}", config.display()))?;
+                let gate_config: GateConfig = serde_json::from_slice(&config_bytes)
+                    .with_context(|| "parse gate config JSON")?;
+
+                let report_bytes = std::fs::read(&report)
+                    .with_context(|| format!("read report {}", report.display()))?;
+                let bench_report: codedb_bench::report::Report =
+                    serde_json::from_slice(&report_bytes).with_context(|| "parse report JSON")?;
+
+                // Anti-gaming asserts — a failure voids the run.
+                if let Err(e) = assert_split_honored(&gate_config) {
+                    eprintln!("VOIDED RUN: split check failed: {e}");
+                    std::process::exit(2);
+                }
+                if let Err(e) = assert_preregistration_immutable(&gate_config, &bench_report) {
+                    eprintln!("VOIDED RUN: preregistration immutability check failed: {e}");
+                    std::process::exit(2);
+                }
+
+                let decision = evaluate(&gate_config, &bench_report);
+                println!("Outcome: {:?}", decision.outcome);
+                for reason in &decision.reasons {
+                    println!("  {reason}");
+                }
+
+                match decision.outcome {
+                    Outcome::Pass => std::process::exit(0),
+                    _ => std::process::exit(1),
+                }
+            }
+        },
         Cmd::Context {
             store,
             task,

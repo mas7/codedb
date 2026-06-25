@@ -7,6 +7,7 @@ members = [
     "crates/codedb-query",
     "crates/codedb-context",
     "crates/codedb",
+    "crates/codedb-bench",
 ]
 
 [workspace.package]

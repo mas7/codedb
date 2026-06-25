@@ -180,6 +180,24 @@ fn upsert(
         });
 }
 
+/// Extract signal-bearing identifier terms from a free-text task description.
+///
+/// This is the shared splitter used by both the CodeDB seeder and the grep/read
+/// baseline arms of the benchmark.  It applies the same tokenisation rules so
+/// both arms see an identical query set.
+///
+/// Splitting boundaries:
+/// - Non-alphanumeric characters.
+/// - camelCase transitions (lower→UPPER).
+/// - snake_case underscores (already covered by non-alphanumeric split).
+///
+/// Tokens shorter than 3 characters or present in the internal stopword list
+/// are dropped.  The output is lowercased and deduplicated in first-occurrence
+/// order.
+pub fn extract_identifiers(text: &str) -> Vec<String> {
+    tokenize(text)
+}
+
 /// Tokenize a free-text string into lowercase, deduped, signal-bearing tokens.
 ///
 /// Splitting boundaries:
