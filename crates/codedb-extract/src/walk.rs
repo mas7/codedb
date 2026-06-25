@@ -1,4 +1,4 @@
-//! Tree-sitter parse → [`FileFact`] + [`RangeFact`]s + walk skeleton.
+//! Tree-sitter parse → [`FileFact`] + [`RangeFact`]s + [`SymbolFact`]s + walk skeleton.
 //!
 //! [`walk_file`] is the main entry point. It parses one file's bytes with the
 //! bundled Rust tree-sitter grammar and emits:
@@ -8,14 +8,17 @@
 //!   - A whole-file range (always first).
 //!   - One range per *named item-ish node* in the tree.
 //!   - A name range for every item-ish node that has a `name` child.
+//! - A sequence of [`SymbolFact`]s, one per named definition node.
 //!
-//! Symbols, imports, and reference occurrences are left empty; they are filled
-//! in by Tasks 4–5.
+//! Imports and reference occurrences are left empty; they are filled in by Task 5.
 
 use codedb_store::Hash;
 
 use crate::coords::LineIndex;
-use crate::facts::{FileFact, ImportFact, ParseStatus, RangeFact, RefOccurrenceFact, SymbolFact};
+use crate::facts::{
+    FileFact, ImportFact, ParseStatus, RangeFact, RefOccurrenceFact, SymbolFact, SymbolKind,
+    Visibility,
+};
 
 // ---------------------------------------------------------------------------
 // Node kinds that get a RangeFact
@@ -38,14 +41,46 @@ const ITEM_KINDS: &[&str] = &[
     "field_declaration",
 ];
 
+/// Node kinds that directly produce a [`SymbolFact`].
+const SYMBOL_ITEM_KINDS: &[&str] = &[
+    "function_item",
+    "struct_item",
+    "enum_item",
+    "union_item",
+    "trait_item",
+    "impl_item",
+    "mod_item",
+    "const_item",
+    "static_item",
+    "type_item",
+    "macro_definition",
+    "enum_variant",
+    "field_declaration",
+    // Associated items inside impl/trait blocks.
+    "function_signature_item",
+    "associated_type",
+];
+
+/// Node kinds that are "containers": they push a name segment onto the mod/type
+/// path stack when entered, and pop it when exited.
+///
+/// `impl_item` is intentionally absent — it handles path management specially.
+const SCOPE_KINDS: &[&str] = &[
+    "mod_item",
+    "struct_item",
+    "enum_item",
+    "union_item",
+    "trait_item",
+];
+
 // ---------------------------------------------------------------------------
 // Output bundle
 // ---------------------------------------------------------------------------
 
 /// Everything extracted from one file.
 ///
-/// Symbols, imports, and ref occurrences are populated in later tasks (4–5);
-/// they are always empty `Vec`s from this task.
+/// Imports and ref occurrences are populated in Task 5; they are always empty
+/// `Vec`s from this task.
 pub struct FileExtract {
     /// The file fact.
     pub file: FileFact,
@@ -60,7 +95,7 @@ pub struct FileExtract {
 }
 
 // ---------------------------------------------------------------------------
-// Private helper
+// Private helpers
 // ---------------------------------------------------------------------------
 
 /// Build a [`RangeFact`] for a tree-sitter node's byte span.
@@ -72,6 +107,218 @@ fn mk_range(file_loc: Hash, node: tree_sitter::Node<'_>, line_index: &LineIndex)
     RangeFact::new(
         file_loc, start, end, start_line, start_col, end_line, end_col,
     )
+}
+
+/// Derive the base module path segments from a file path.
+///
+/// Mapping rules:
+/// - `src/lib.rs`  or `src/main.rs` → `["crate"]`
+/// - `src/foo.rs`                   → `["crate", "foo"]`
+/// - `src/foo/mod.rs`               → `["crate", "foo"]`
+/// - `src/foo/bar.rs`               → `["crate", "foo", "bar"]`
+///
+/// For paths that do not start with `src/`, fall back to using just the stem
+/// sequence after stripping a leading `lib`/`main` stem.
+fn module_path_for(path: &str) -> Vec<String> {
+    // Normalise separators.
+    let norm = path.replace('\\', "/");
+    let norm = norm.trim_start_matches("./");
+
+    // Strip leading `src/` if present.
+    let after_src = if let Some(rest) = norm.strip_prefix("src/") {
+        rest
+    } else {
+        norm
+    };
+
+    // Strip `.rs` extension.
+    let stem = after_src.strip_suffix(".rs").unwrap_or(after_src);
+
+    // Determine segments.
+    let mut parts: Vec<&str> = stem.split('/').collect();
+
+    // `lib`, `main`, or `mod` as the final component → drop it (these are
+    // the crate root or a mod.rs file whose module is named by the directory).
+    if matches!(
+        parts.last().copied(),
+        Some("lib") | Some("main") | Some("mod")
+    ) {
+        parts.pop();
+    }
+
+    let mut result = vec!["crate".to_owned()];
+    for p in parts {
+        if !p.is_empty() {
+            result.push(p.to_owned());
+        }
+    }
+    result
+}
+
+/// Extract the text of a node from the raw bytes.
+///
+/// Always uses `from_utf8_lossy` so that non-UTF-8 input does not panic.
+fn node_text(node: tree_sitter::Node<'_>, src: &[u8]) -> String {
+    String::from_utf8_lossy(&src[node.start_byte()..node.end_byte()]).into_owned()
+}
+
+/// Parse the `visibility_modifier` child of a node and return a [`Visibility`].
+///
+/// The tree-sitter-rust grammar does NOT expose visibility as a named field;
+/// it is just an unnamed leading child of kind `"visibility_modifier"`.
+/// We scan the first few children (before the first keyword token) to find it.
+fn parse_visibility(node: tree_sitter::Node<'_>, src: &[u8]) -> Visibility {
+    let child_count = node.child_count();
+    for i in 0..child_count.min(3) {
+        let child = node.child(i as u32).expect("child index in bounds");
+        if child.kind() == "visibility_modifier" {
+            let text = node_text(child, src);
+            return if text == "pub" {
+                Visibility::Pub
+            } else if text.starts_with("pub(crate)") {
+                Visibility::PubCrate
+            } else if let Some(inner) = text
+                .strip_prefix("pub(in ")
+                .and_then(|s| s.strip_suffix(')'))
+            {
+                Visibility::PubIn(inner.trim().to_owned())
+            } else if text.starts_with("pub(") {
+                // pub(self), pub(super) — treat as PubCrate for our purposes.
+                Visibility::PubCrate
+            } else {
+                Visibility::Pub
+            };
+        }
+    }
+    Visibility::Private
+}
+
+/// Collect outer `attribute_item` siblings that immediately precede `node`.
+///
+/// Walks backwards through previous siblings while they are `attribute_item`
+/// nodes, collecting them in forward order. Returns `"@parse-error"` tag if
+/// any ancestor is an ERROR node.
+fn collect_attrs(node: tree_sitter::Node<'_>, src: &[u8], in_error: bool) -> Vec<String> {
+    let mut attrs: Vec<String> = Vec::new();
+
+    // Walk backwards through preceding siblings.
+    let mut cursor = node;
+    while let Some(prev) = cursor.prev_sibling() {
+        if prev.kind() == "attribute_item" {
+            attrs.push(node_text(prev, src));
+            cursor = prev;
+        } else {
+            break;
+        }
+    }
+
+    attrs.reverse();
+
+    if in_error {
+        attrs.push("@parse-error".to_owned());
+    }
+
+    attrs
+}
+
+/// Collect leading doc-comment text from `///` or `/** */` comments immediately
+/// above `node`.
+///
+/// Returns `None` if no doc comments are found.
+fn collect_doc(node: tree_sitter::Node<'_>, src: &[u8]) -> Option<String> {
+    let mut lines: Vec<String> = Vec::new();
+
+    // Walk backwards through preceding siblings, but skip attribute_item nodes.
+    let mut cursor = node;
+    while let Some(prev) = cursor.prev_sibling() {
+        match prev.kind() {
+            "line_comment" => {
+                let text = node_text(prev, src);
+                // Only capture `///` or `//!` doc comments.
+                if text.starts_with("///") || text.starts_with("//!") {
+                    // Strip the leading `/// ` or `///`.
+                    let stripped = text
+                        .strip_prefix("///")
+                        .or_else(|| text.strip_prefix("//!"))
+                        .unwrap_or("")
+                        .trim_start_matches(' ')
+                        .to_owned();
+                    lines.push(stripped);
+                    cursor = prev;
+                } else {
+                    // Plain comment — stop.
+                    break;
+                }
+            }
+            "block_comment" => {
+                let text = node_text(prev, src);
+                if text.starts_with("/**") {
+                    let inner = text
+                        .strip_prefix("/**")
+                        .and_then(|s| s.strip_suffix("*/"))
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    lines.push(inner);
+                    cursor = prev;
+                } else {
+                    break;
+                }
+            }
+            // Skip attribute_item nodes so attrs above the doc comment don't
+            // interrupt collection.
+            "attribute_item" => {
+                cursor = prev;
+            }
+            _ => break,
+        }
+    }
+
+    if lines.is_empty() {
+        None
+    } else {
+        lines.reverse();
+        Some(lines.join("\n"))
+    }
+}
+
+/// Extract the signature string for a definition node.
+///
+/// For `function_item`/`function_signature_item`: the text from the start of
+/// the item up to (not including) the body block. If there is no body, returns
+/// the whole item text.
+///
+/// For all other items: the full item text (minus the body's inner content is
+/// acceptable but complex; we return the whole item text for simplicity, which
+/// is correct and documented).
+fn extract_signature(node: tree_sitter::Node<'_>, src: &[u8]) -> String {
+    // For function items, return the text up to (but not including) the body block.
+    if matches!(node.kind(), "function_item" | "function_signature_item") {
+        if let Some(body) = node.child_by_field_name("body") {
+            let sig_end = body.start_byte();
+            let sig_bytes = &src[node.start_byte()..sig_end];
+            return String::from_utf8_lossy(sig_bytes).trim_end().to_owned();
+        }
+    }
+    // Default: return full item text.
+    node_text(node, src)
+}
+
+// ---------------------------------------------------------------------------
+// Symbol emission state
+// ---------------------------------------------------------------------------
+
+/// Transient stack frame used during the pre-order walk.
+#[derive(Clone)]
+struct Frame {
+    /// Kind of the container node that pushed this frame.
+    node_kind: &'static str,
+    /// The path segment this frame added to the mod path (e.g. `"Client"`).
+    /// For `impl_item` this is the Self-type identifier (e.g. `"Client"`).
+    segment: String,
+    /// The `SymbolFact` id of the symbol that opened this scope (for `parent`
+    /// on child symbols).
+    symbol_id: Option<crate::facts::Loc>,
 }
 
 // ---------------------------------------------------------------------------
@@ -123,83 +370,181 @@ pub fn walk_file(path: &str, src: &[u8]) -> FileExtract {
         }
     };
 
-    // --- Count error/missing nodes and collect ranges in one pre-order pass ---
-    let root = tree.root_node();
+    // --- Compute file_loc (path + blob only; independent of parse_status) ---
+    let file_loc = FileFact::new(path, blob, byte_len, line_len, ParseStatus::Clean).id;
+
+    // --- Base module path derived from the file path ---
+    let base_mod_path: Vec<String> = module_path_for(path);
+
+    // --- Walk state ---
     let mut error_count: u32 = 0;
     let mut ranges: Vec<RangeFact> = Vec::new();
-
-    // Compute the file fact id first (we need the Loc to build RangeFacts).
-    // We know byte_len and line_len now; parse_status is determined below.
-    // We use a two-pass approach: first gather all data, then build FileFact.
-    // But FileFact::id depends on path+blob only — not on parse_status — so
-    // we can compute file_loc once from a temporary FileFact (using any status)
-    // and reuse that Loc for all RangeFacts.
-    let file_loc = FileFact::new(path, blob, byte_len, line_len, ParseStatus::Clean).id;
+    let mut symbols: Vec<SymbolFact> = Vec::new();
 
     // Whole-file range (always first).
     if byte_len == 0 {
-        // Empty file: a zero-span range at the origin.
         ranges.push(RangeFact::new(file_loc, 0, 0, 0, 0, 0, 0));
     } else {
-        // end_byte is exclusive (byte_len); end position = line_col of the byte
-        // past the last byte (matches tree-sitter convention).
         let (end_line, end_col) = line_index.line_col(byte_len);
         ranges.push(RangeFact::new(
             file_loc, 0, byte_len, 0, 0, end_line, end_col,
         ));
     }
 
+    // Scope stack. Each entry records the container that pushed it. The
+    // `segment` field is the path component added when entering that container.
+    // At any point, the current module/type path is:
+    //   base_mod_path + [frame.segment for frame in scope_stack]
+    //
+    // Additionally, for impl_item frames we record the Self-type text so that
+    // children can build `crate::net::Client::connect`.
+    let mut scope_stack: Vec<Frame> = Vec::new();
+
+    // Track error-subtree depth so we can tag symbols inside ERROR nodes.
+    let mut error_depth: u32 = 0;
+
     // Pre-order tree walk using TreeCursor.
-    // We track depth relative to the root so we know when to stop ascending.
+    let root = tree.root_node();
     let mut cursor = root.walk();
     let mut depth: usize = 0;
+
+    // We implement the walk as a manual pre-order traversal, tracking depth.
+    // On each node we decide whether to push a scope frame and emit a symbol.
+    // On ascent past a node's depth we pop scope frames.
+
+    // To detect "leaving a node" we maintain a stack of (depth, scope_len_before)
+    // indexed by the depth at which a scope was pushed. When we ascend from
+    // depth D back to D-1 and depth D had a scope pushed, we pop it.
+    // We use a Vec<Option<usize>> indexed by depth: scope_at_depth[d] = Some(idx) means
+    // the scope at depth d was pushed at scope_stack index idx.
+    let mut scope_depth_map: Vec<Option<usize>> = Vec::new(); // depth → scope_stack index (or None)
+    let mut error_depth_set: std::collections::HashSet<usize> = std::collections::HashSet::new();
+
+    // Helper to ensure scope_depth_map is large enough.
+    let ensure_depth = |map: &mut Vec<Option<usize>>, d: usize| {
+        while map.len() <= d {
+            map.push(None);
+        }
+    };
+
     loop {
         let node = cursor.node();
 
         // Count error / missing nodes.
         if node.is_error() || node.is_missing() {
             error_count = error_count.saturating_add(1);
+            error_depth_set.insert(depth);
+            error_depth = error_depth.saturating_add(1);
         }
 
         // Emit ranges for named item-ish nodes.
         let kind = node.kind();
         if ITEM_KINDS.contains(&kind) {
             ranges.push(mk_range(file_loc, node, &line_index));
-
-            // Name child range.
             if let Some(name_node) = node.child_by_field_name("name") {
                 ranges.push(mk_range(file_loc, name_node, &line_index));
+            }
+        }
+
+        // --- Symbol emission ---
+        if SYMBOL_ITEM_KINDS.contains(&kind) {
+            let in_error = error_depth > 0;
+            let sym_opt = emit_symbol(
+                node,
+                kind,
+                src,
+                file_loc,
+                &line_index,
+                &base_mod_path,
+                &scope_stack,
+                in_error,
+                &mut ranges,
+            );
+            if let Some(sym) = sym_opt {
+                // Check if this node kind pushes a scope for its children.
+                let should_push_scope = SCOPE_KINDS.contains(&kind) || kind == "impl_item";
+
+                if should_push_scope {
+                    let sym_id = sym.id;
+                    let segment = match kind {
+                        "impl_item" => {
+                            // The impl segment is the Self-type text.
+                            impl_self_type_text(node, src)
+                        }
+                        _ => {
+                            // For all other scope kinds, the segment is the name.
+                            node.child_by_field_name("name")
+                                .map(|n| node_text(n, src))
+                                .unwrap_or_default()
+                        }
+                    };
+                    let frame = Frame {
+                        node_kind: kind_to_static(kind),
+                        segment,
+                        symbol_id: Some(sym_id),
+                    };
+                    let frame_idx = scope_stack.len();
+                    scope_stack.push(frame);
+
+                    // Record that this depth pushed a scope frame.
+                    ensure_depth(&mut scope_depth_map, depth);
+                    scope_depth_map[depth] = Some(frame_idx);
+                }
+
+                symbols.push(sym);
             }
         }
 
         // Advance cursor: depth-first pre-order.
         if cursor.goto_first_child() {
             depth += 1;
+            ensure_depth(&mut scope_depth_map, depth);
             continue;
         }
-        if cursor.goto_next_sibling() {
-            continue;
-        }
-        // Ascend until we can move to the next sibling or reach the root.
+
+        // Can't go deeper — start ascending.
         loop {
+            // Before ascending from current depth, pop any scope frame opened
+            // at this depth.
+            pop_scope_at_depth(
+                depth,
+                &mut scope_stack,
+                &mut scope_depth_map,
+                &mut error_depth,
+                &mut error_depth_set,
+            );
+
             if depth == 0 {
-                // Already at the starting root; done.
                 break;
             }
+
+            if cursor.goto_next_sibling() {
+                // Stay at same depth level, but clear the depth slot because
+                // we've moved to a sibling (the old frame was for the just-left
+                // node, not the sibling).
+                ensure_depth(&mut scope_depth_map, depth);
+                // (The new sibling may push its own frame; this depth slot is now free.)
+                break;
+            }
+
             cursor.goto_parent();
             depth -= 1;
-            if depth == 0 {
-                // Returned to root; traversal complete.
-                break;
-            }
-            if cursor.goto_next_sibling() {
-                break;
-            }
         }
-        // If we're back at depth 0, the traversal is finished.
+
         if depth == 0 {
             break;
         }
+    }
+
+    // Pop any remaining scope frames (in case walk ended without ascending fully).
+    for d in (0..scope_depth_map.len()).rev() {
+        pop_scope_at_depth(
+            d,
+            &mut scope_stack,
+            &mut scope_depth_map,
+            &mut error_depth,
+            &mut error_depth_set,
+        );
     }
 
     let parse_status = if error_count == 0 {
@@ -213,9 +558,257 @@ pub fn walk_file(path: &str, src: &[u8]) -> FileExtract {
     FileExtract {
         file,
         ranges,
-        symbols: Vec::new(),
+        symbols,
         imports: Vec::new(),
         refs: Vec::new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pop scope helper
+// ---------------------------------------------------------------------------
+
+fn pop_scope_at_depth(
+    depth: usize,
+    scope_stack: &mut Vec<Frame>,
+    scope_depth_map: &mut [Option<usize>],
+    error_depth: &mut u32,
+    error_depth_set: &mut std::collections::HashSet<usize>,
+) {
+    if depth < scope_depth_map.len() {
+        if let Some(frame_idx) = scope_depth_map[depth].take() {
+            // Pop everything from frame_idx onwards (should be exactly one frame
+            // since we push at most one per depth, but truncate to be safe).
+            if frame_idx < scope_stack.len() {
+                scope_stack.truncate(frame_idx);
+            }
+        }
+    }
+    if error_depth_set.remove(&depth) {
+        *error_depth = error_depth.saturating_sub(1);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// impl_item Self-type extraction
+// ---------------------------------------------------------------------------
+
+/// Return the Self-type text for an `impl_item` node (e.g. `"Client"`).
+///
+/// For `impl Trait for Type`, returns `"Type"`.
+/// For `impl Type`, returns `"Type"`.
+fn impl_self_type_text(node: tree_sitter::Node<'_>, src: &[u8]) -> String {
+    if let Some(type_node) = node.child_by_field_name("type") {
+        // Extract just the base type identifier, stripping generic parameters.
+        // For `Client<T>` we want `Client`. We extract the first named child
+        // that is a type_identifier or scoped_type_identifier.
+        let text = node_text(type_node, src);
+        // Strip generic brackets: take everything up to `<` if present.
+        let base = text.split('<').next().unwrap_or(&text).trim();
+        // For scoped types like `foo::Bar`, keep only the last segment.
+        let last_seg = base.split("::").last().unwrap_or(base);
+        return last_seg.to_owned();
+    }
+    String::new()
+}
+
+// ---------------------------------------------------------------------------
+// SymbolKind derivation
+// ---------------------------------------------------------------------------
+
+/// Determine the [`SymbolKind`] for a node given its tree-sitter kind string
+/// and whether it's directly inside an impl or trait block.
+fn node_kind_to_symbol_kind(kind: &str, parent_node_kind: Option<&str>) -> Option<SymbolKind> {
+    match kind {
+        "function_item" | "function_signature_item" => {
+            // AssocFn if directly inside an impl_item or trait_item.
+            match parent_node_kind {
+                Some("impl_item") | Some("trait_item") => Some(SymbolKind::AssocFn),
+                _ => Some(SymbolKind::Fn),
+            }
+        }
+        "struct_item" => Some(SymbolKind::Struct),
+        "enum_item" => Some(SymbolKind::Enum),
+        "union_item" => Some(SymbolKind::Union),
+        "trait_item" => Some(SymbolKind::Trait),
+        "impl_item" => {
+            // Will be determined below based on presence of a `trait` field.
+            Some(SymbolKind::ImplInherent) // placeholder; refined in emit_symbol
+        }
+        "mod_item" => Some(SymbolKind::Mod),
+        "const_item" => match parent_node_kind {
+            Some("impl_item") | Some("trait_item") => Some(SymbolKind::AssocConst),
+            _ => Some(SymbolKind::Const),
+        },
+        "static_item" => Some(SymbolKind::Static),
+        "type_item" => Some(SymbolKind::TypeAlias),
+        "associated_type" => Some(SymbolKind::AssocType),
+        "macro_definition" => Some(SymbolKind::MacroRules),
+        "enum_variant" => Some(SymbolKind::Variant),
+        "field_declaration" => Some(SymbolKind::Field),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core symbol emitter
+// ---------------------------------------------------------------------------
+
+/// Emit a [`SymbolFact`] for a node, returning `None` if the node does not
+/// map to a symbol.
+///
+/// Also emits the def_range and name_range into `ranges` (they may duplicate
+/// entries from the range-only walk; that is acceptable — they have stable ids).
+#[allow(clippy::too_many_arguments)]
+fn emit_symbol(
+    node: tree_sitter::Node<'_>,
+    kind: &str,
+    src: &[u8],
+    file_loc: Hash,
+    line_index: &LineIndex,
+    base_mod_path: &[String],
+    scope_stack: &[Frame],
+    in_error: bool,
+    ranges: &mut Vec<RangeFact>,
+) -> Option<SymbolFact> {
+    // Determine the direct parent container kind (the innermost scope frame).
+    let parent_frame = scope_stack.last();
+    let parent_node_kind: Option<&str> = parent_frame.map(|f| f.node_kind);
+
+    // Map to SymbolKind.
+    let mut sym_kind = node_kind_to_symbol_kind(kind, parent_node_kind)?;
+
+    // Refine impl_item: ImplInherent vs ImplTrait.
+    if kind == "impl_item" {
+        if node.child_by_field_name("trait").is_some() {
+            sym_kind = SymbolKind::ImplTrait;
+        } else {
+            sym_kind = SymbolKind::ImplInherent;
+        }
+    }
+
+    // --- Name ---
+    let name: String = match kind {
+        "impl_item" => {
+            // The "name" of an impl block is the Self-type.
+            impl_self_type_text(node, src)
+        }
+        _ => {
+            let name_node = node.child_by_field_name("name")?;
+            node_text(name_node, src)
+        }
+    };
+
+    if name.is_empty() {
+        return None;
+    }
+
+    // --- name_path ---
+    // Build: base_mod_path + [frame.segment for frame in scope_stack] + name
+    // For impl_item children (AssocFn, AssocConst, AssocType), the innermost
+    // scope frame is the impl's Self-type. So `connect` → `crate::net::Client::connect`.
+    let name_path: String = {
+        let mut parts: Vec<&str> = Vec::with_capacity(base_mod_path.len() + scope_stack.len() + 1);
+        for seg in base_mod_path {
+            parts.push(seg.as_str());
+        }
+        for frame in scope_stack {
+            if !frame.segment.is_empty() {
+                parts.push(frame.segment.as_str());
+            }
+        }
+        // For impl_item itself, name_path uses the Self-type (already in `name`).
+        // For other items, append name.
+        // Note: impl_item's own frame is NOT in scope_stack yet when we emit it;
+        // the frame is pushed AFTER this function returns.
+        parts.push(name.as_str());
+        parts.join("::")
+    };
+
+    // --- Ranges ---
+    let def_range = mk_range(file_loc, node, line_index);
+    let start_byte = def_range.start_byte;
+    let end_byte = def_range.end_byte;
+    let def_loc = def_range.id;
+    ranges.push(def_range);
+
+    let name_range_loc: crate::facts::Loc = if kind == "impl_item" {
+        // impl_item has no `name` field — use the Self-type node range if
+        // available, otherwise fall back to the def_range.
+        node.child_by_field_name("type")
+            .map(|type_node| {
+                let r = mk_range(file_loc, type_node, line_index);
+                let loc = r.id;
+                ranges.push(r);
+                loc
+            })
+            .unwrap_or(def_loc)
+    } else {
+        node.child_by_field_name("name")
+            .map(|name_node| {
+                let r = mk_range(file_loc, name_node, line_index);
+                let loc = r.id;
+                ranges.push(r);
+                loc
+            })
+            .unwrap_or(def_loc)
+    };
+
+    // --- Signature ---
+    let signature = extract_signature(node, src);
+
+    // --- Visibility ---
+    let visibility = parse_visibility(node, src);
+
+    // --- Attributes ---
+    let mut attrs = collect_attrs(node, src, in_error);
+
+    // Tag error subtree.
+    if in_error && !attrs.iter().any(|a| a == "@parse-error") {
+        attrs.push("@parse-error".to_owned());
+    }
+
+    // --- Doc comment ---
+    let doc = collect_doc(node, src);
+
+    // --- Parent ---
+    let parent: Option<crate::facts::Loc> = parent_frame.and_then(|f| f.symbol_id);
+
+    let sym = SymbolFact::new(
+        file_loc,
+        sym_kind,
+        &name,
+        &name_path,
+        def_loc,
+        name_range_loc,
+        &signature,
+        visibility,
+        parent,
+        attrs,
+        doc,
+        start_byte,
+        end_byte,
+    );
+
+    Some(sym)
+}
+
+// ---------------------------------------------------------------------------
+// Static kind string conversion
+// ---------------------------------------------------------------------------
+
+/// Convert a runtime kind string to a `&'static str` for `Frame::node_kind`.
+///
+/// Only called for the node kinds in `SCOPE_KINDS` + `"impl_item"`.
+fn kind_to_static(kind: &str) -> &'static str {
+    match kind {
+        "mod_item" => "mod_item",
+        "struct_item" => "struct_item",
+        "enum_item" => "enum_item",
+        "union_item" => "union_item",
+        "trait_item" => "trait_item",
+        "impl_item" => "impl_item",
+        _ => "unknown",
     }
 }
 
@@ -277,11 +870,23 @@ mod tests {
     }
 
     #[test]
-    fn symbols_imports_refs_empty() {
+    fn symbols_not_empty_for_fn() {
         let src = "use std::collections::HashMap;\nfn main() {}\n";
         let out = walk_file("src/m.rs", src.as_bytes());
-        assert!(out.symbols.is_empty());
+        assert!(!out.symbols.is_empty(), "expected at least fn main");
         assert!(out.imports.is_empty());
         assert!(out.refs.is_empty());
+    }
+
+    #[test]
+    fn module_path_helper() {
+        assert_eq!(module_path_for("src/lib.rs"), vec!["crate"]);
+        assert_eq!(module_path_for("src/main.rs"), vec!["crate"]);
+        assert_eq!(module_path_for("src/net.rs"), vec!["crate", "net"]);
+        assert_eq!(module_path_for("src/foo/mod.rs"), vec!["crate", "foo"]);
+        assert_eq!(
+            module_path_for("src/foo/bar.rs"),
+            vec!["crate", "foo", "bar"]
+        );
     }
 }

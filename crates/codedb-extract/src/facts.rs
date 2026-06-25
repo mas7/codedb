@@ -27,7 +27,7 @@ pub type Loc = Hash;
 // ---------------------------------------------------------------------------
 
 /// The syntactic / semantic category of a symbol definition.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum SymbolKind {
     /// A free function (`fn foo()`).
