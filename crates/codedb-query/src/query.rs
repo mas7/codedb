@@ -424,20 +424,6 @@ pub fn imports(ix: &Indexes, file: &str, opts: &QueryOpts) -> QueryResult<Import
         }
     };
 
-    // Build a set of import fact ids that have a resolved `Imports` edge from
-    // the file. We look at edges_out[file_id] for Imports edges; the `via`
-    // field on an EdgeRef is not directly stored here, but we can also check
-    // edges_in for the imported symbol — the import fact id is not readily
-    // available from EdgeRef alone, so we use a simpler heuristic: if there is
-    // any `Imports` edge out of the file, mark all imports as `Exact`; otherwise
-    // fall back to `Textual`. For per-import precision we check edges_out of the
-    // import fact id itself.
-    let file_has_imports_edge = ix
-        .edges_out
-        .get(&file_id)
-        .map(|edges| edges.iter().any(|e| e.kind == EdgeKind::Imports))
-        .unwrap_or(false);
-
     // (confidence, imported_path, local_name, import_fact_id)
     let mut raw: Vec<(Confidence, String, Option<String>, Hash)> = Vec::new();
 
@@ -445,21 +431,18 @@ pub fn imports(ix: &Indexes, file: &str, opts: &QueryOpts) -> QueryResult<Import
         if imp.file != file_id {
             continue;
         }
-        // Per-import confidence: check whether there is an Imports edge whose
-        // source is this import fact id (edge was recorded with via=imp.id).
-        // Since EdgeRef doesn't store `via`, we approximate: if the import fact
-        // id appears as an edges_out key with an Imports edge, use Exact.
+        // v1: per-import resolved-confidence is only available when the import
+        // fact id keys an out-edge with kind Imports (meaning the resolver
+        // recorded a resolved target for this specific import). Imports edges
+        // are keyed with the FILE as source and the imported symbol as dst, so
+        // an import-fact id never appears as an edges_in key; checking edges_in
+        // would always be false. We report Exact only on the edges_out hit, and
+        // fall back to Textual conservatively otherwise.
         let has_resolved_edge = ix
             .edges_out
             .get(&imp.id)
             .map(|edges| edges.iter().any(|e| e.kind == EdgeKind::Imports))
-            .unwrap_or(false)
-            || (file_has_imports_edge
-                && ix
-                    .edges_in
-                    .get(&imp.id)
-                    .map(|edges| edges.iter().any(|e| e.kind == EdgeKind::Imports))
-                    .unwrap_or(false));
+            .unwrap_or(false);
 
         let confidence = if has_resolved_edge {
             Confidence::Exact

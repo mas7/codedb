@@ -3,8 +3,8 @@
 ## Purpose
 
 CodeDB read-side: in-memory indexes built from snapshot facts and the six
-code-native queries (definitions, references, callers, callees, type hierarchy,
-diagnostics). No write path, no store mutations.
+code-native queries (`symbol_at`, `references`, `callers`, `callees`,
+`imports`, `tests_for`). No write path, no store mutations.
 
 ## Public API contract (planned)
 
