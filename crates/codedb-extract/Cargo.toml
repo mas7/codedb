@@ -1,0 +1,19 @@
+[package]
+name = "codedb-extract"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+codedb-store = { path = "../codedb-store" }
+tree-sitter.workspace = true
+tree-sitter-rust.workspace = true
+serde.workspace = true
+postcard.workspace = true
+blake3.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
