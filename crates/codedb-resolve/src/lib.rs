@@ -4,6 +4,8 @@
 
 pub mod edge;
 pub mod load;
+pub mod scope;
 
 pub use edge::{Confidence, Edge, EdgeKind, Endpoint};
 pub use load::{load_snapshot, Loaded};
+pub use scope::{build_scopes, ImportTarget, ScopeModel, ScopeTable};
