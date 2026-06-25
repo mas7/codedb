@@ -114,3 +114,67 @@ fn macro_invocation_is_flagged_no_fabricated_symbol() {
         names
     );
 }
+
+#[test]
+fn ranges_within_file_and_name_within_def() {
+    let src = include_bytes!("fixtures/sample_crate/src/net.rs");
+    let out = walk_file("src/net.rs", src);
+    let by_id: std::collections::HashMap<_, _> = out.ranges.iter().map(|r| (r.id, r)).collect();
+    // Every range is within the file and well-formed.
+    for r in &out.ranges {
+        assert!(r.start_byte <= r.end_byte, "inverted range");
+        assert!(r.end_byte <= out.file.byte_len, "range past EOF");
+    }
+    // Every symbol's name range is contained within its definition range.
+    let mut checked = 0usize;
+    for s in &out.symbols {
+        if let (Some(def), Some(name)) = (by_id.get(&s.def_range), by_id.get(&s.name_range)) {
+            assert!(
+                name.start_byte >= def.start_byte && name.end_byte <= def.end_byte,
+                "name ({},{}) not within def ({},{}) for {}",
+                name.start_byte,
+                name.end_byte,
+                def.start_byte,
+                def.end_byte,
+                s.name_path
+            );
+            checked += 1;
+        }
+    }
+    assert_eq!(
+        checked,
+        out.symbols.len(),
+        "every symbol's def+name ranges are emitted"
+    );
+}
+
+#[test]
+fn kind_coverage() {
+    let src = include_bytes!("fixtures/sample_crate/src/kinds.rs");
+    let out = walk_file("src/kinds.rs", src);
+    let kinds: Vec<SymbolKind> = out.symbols.iter().map(|s| s.kind).collect();
+    for expected in [
+        SymbolKind::Trait,
+        SymbolKind::Struct,
+        SymbolKind::ImplTrait,
+        SymbolKind::Enum,
+        SymbolKind::Variant,
+        SymbolKind::Const,
+        SymbolKind::Static,
+        SymbolKind::TypeAlias,
+        SymbolKind::MacroRules,
+        SymbolKind::AssocFn,
+    ] {
+        assert!(
+            kinds.contains(&expected),
+            "missing kind {expected:?}; got {kinds:?}"
+        );
+    }
+    // An enum variant carries its enum as parent.
+    let variant_a = out
+        .symbols
+        .iter()
+        .find(|s| s.name == "A" && s.kind == SymbolKind::Variant)
+        .expect("enum variant A");
+    assert!(variant_a.parent.is_some(), "variant A has no parent");
+}
