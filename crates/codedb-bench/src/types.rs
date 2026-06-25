@@ -7,6 +7,8 @@ use std::collections::BTreeSet;
 // ---------------------------------------------------------------------------
 
 /// A single item surfaced by a context arm (one file span with its token estimate).
+///
+/// **Invariant**: `est_tokens == count_tokens(content.len() as u32)` for every item.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SurfacedItem {
     /// Path to the file containing this item.
@@ -14,7 +16,11 @@ pub struct SurfacedItem {
     /// Byte range `(start, end)` within the file (end is exclusive).
     pub byte_range: (u32, u32),
     /// Estimated token count for this item's byte span.
+    ///
+    /// Must equal `count_tokens(content.len() as u32)`.
     pub est_tokens: u32,
+    /// Exact content of the surfaced span (UTF-8; lossy for non-UTF-8 files).
+    pub content: String,
 }
 
 /// The complete result produced by one benchmark arm for a single task.
@@ -141,17 +147,30 @@ mod tests {
 
     #[test]
     fn context_result_serde_roundtrip() {
+        use crate::tokens::count_tokens;
+
+        // 100 ASCII bytes → content.len() == 100.
+        let content = "a".repeat(100);
+        let est_tokens = count_tokens(content.len() as u32);
         let result = ContextResult {
             arm: "codedb-v1".to_owned(),
             items: vec![SurfacedItem {
                 file: "src/lib.rs".to_owned(),
-                byte_range: (0, 100),
-                est_tokens: 25,
+                byte_range: (0, content.len() as u32),
+                est_tokens,
+                content: content.clone(),
             }],
-            total_tokens: 25,
+            total_tokens: est_tokens,
             surfaced_files: BTreeSet::from(["src/lib.rs".to_owned()]),
             surfaced_symbols: BTreeSet::from(["my_fn".to_owned()]),
         };
+
+        // Invariant: est_tokens == count_tokens(content.len()).
+        assert_eq!(
+            result.items[0].est_tokens,
+            count_tokens(result.items[0].content.len() as u32),
+            "SurfacedItem invariant violated in test fixture"
+        );
 
         let json = serde_json::to_string(&result).expect("serialize");
         let decoded: ContextResult = serde_json::from_str(&json).expect("deserialize");

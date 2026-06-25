@@ -3,6 +3,8 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 pub mod baseline;
+pub mod codedb_arm;
+pub mod edit_stage;
 pub mod ground_truth;
 pub mod replay;
 pub mod snapshot;

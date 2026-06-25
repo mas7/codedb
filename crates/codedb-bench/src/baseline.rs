@@ -309,7 +309,9 @@ pub fn baseline(
             Ok(b) => b,
             Err(_) => continue, // file disappeared — skip
         };
-        let file_len = bytes.len() as u32;
+        // Use UTF-8 lossy content so that content.len() is consistent with est_tokens.
+        let content = String::from_utf8_lossy(&bytes).into_owned();
+        let file_len = content.len() as u32;
         let candidate_range = (file.clone(), (0u32, file_len));
 
         // Would adding this file exceed the budget?
@@ -327,6 +329,7 @@ pub fn baseline(
             file: file.clone(),
             byte_range: (0, file_len),
             est_tokens: est,
+            content,
         });
         surfaced_files.insert(file.clone());
 
@@ -452,8 +455,14 @@ pub fn baseline_fn(
                 break 'outer;
             }
 
-            // Accept the symbol.
-            let est = count_tokens(sym_end.saturating_sub(sym_start));
+            // Accept the symbol: materialize content from the cached file bytes.
+            let content = String::from_utf8_lossy(
+                file_bytes
+                    .get(sym_start as usize..sym_end as usize)
+                    .unwrap_or(&[]),
+            )
+            .into_owned();
+            let est = count_tokens(content.len() as u32);
             ranges.push(candidate);
             seen_symbols.insert(hit.name_path.clone());
             surfaced_symbols.insert(hit.name_path);
@@ -462,6 +471,7 @@ pub fn baseline_fn(
                 file: file.clone(),
                 byte_range: (sym_start, sym_end),
                 est_tokens: est,
+                content,
             });
         }
     }
@@ -731,15 +741,25 @@ mod tests {
         let result =
             baseline(&repo, &parent_sha, &task, 8192, &snap).expect("baseline must not error");
 
-        // For each surfaced item, its est_tokens must equal count_tokens(file_len).
+        // For each surfaced item, est_tokens must equal count_tokens(content.len()).
         for item in &result.items {
-            let (start, end) = item.byte_range;
-            let span_len = end.saturating_sub(start);
-            let expected = count_tokens(span_len);
+            let expected = count_tokens(item.content.len() as u32);
             assert_eq!(
-                item.est_tokens, expected,
-                "est_tokens for {} should be count_tokens({}) = {}, got {}",
-                item.file, span_len, expected, item.est_tokens
+                item.est_tokens,
+                expected,
+                "est_tokens for {} should be count_tokens(content.len()={}) = {}, got {}",
+                item.file,
+                item.content.len(),
+                expected,
+                item.est_tokens
+            );
+            // byte_range must reflect the content length (for whole-file items).
+            let (start, end) = item.byte_range;
+            assert_eq!(
+                end.saturating_sub(start),
+                item.content.len() as u32,
+                "byte_range span for {} must equal content.len()",
+                item.file
             );
         }
 
