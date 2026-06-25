@@ -16,8 +16,8 @@ use codedb_store::Hash;
 
 use crate::coords::LineIndex;
 use crate::facts::{
-    FileFact, ImportFact, ParseStatus, RangeFact, RefOccurrenceFact, SymbolFact, SymbolKind,
-    Visibility,
+    FileFact, ImportFact, ImportKind, ParseStatus, RangeFact, RefKind, RefOccurrenceFact,
+    SymbolFact, SymbolKind, Visibility,
 };
 
 // ---------------------------------------------------------------------------
@@ -160,6 +160,95 @@ fn module_path_for(path: &str) -> Vec<String> {
 /// Always uses `from_utf8_lossy` so that non-UTF-8 input does not panic.
 fn node_text(node: tree_sitter::Node<'_>, src: &[u8]) -> String {
     String::from_utf8_lossy(&src[node.start_byte()..node.end_byte()]).into_owned()
+}
+
+/// Expand a `use` tree node into one [`ImportFact`] per leaf, prefixing nested
+/// paths. Handles simple/scoped paths, `{...}` lists, `as` renames, and globs;
+/// unknown forms fall back to emitting the whole text as a single `Use` import.
+fn collect_use_paths(
+    node: tree_sitter::Node<'_>,
+    src: &[u8],
+    prefix: &str,
+    file_loc: Hash,
+    range_id: Hash,
+    out: &mut Vec<ImportFact>,
+) {
+    let joined = |leaf: &str| {
+        if prefix.is_empty() {
+            leaf.to_owned()
+        } else {
+            format!("{prefix}::{leaf}")
+        }
+    };
+    match node.kind() {
+        "identifier" | "scoped_identifier" => {
+            out.push(ImportFact::new(
+                file_loc,
+                ImportKind::Use,
+                &joined(&node_text(node, src)),
+                None,
+                range_id,
+            ));
+        }
+        "use_wildcard" => {
+            let text = node_text(node, src);
+            let base = text.trim_end_matches('*').trim_end_matches("::").to_owned();
+            out.push(ImportFact::new(
+                file_loc,
+                ImportKind::GlobUse,
+                &joined(&base),
+                None,
+                range_id,
+            ));
+        }
+        "use_as_clause" => {
+            let path = node
+                .child_by_field_name("path")
+                .map(|n| node_text(n, src))
+                .unwrap_or_default();
+            let alias = node.child_by_field_name("alias").map(|n| node_text(n, src));
+            out.push(ImportFact::new(
+                file_loc,
+                ImportKind::Use,
+                &joined(&path),
+                alias,
+                range_id,
+            ));
+        }
+        "scoped_use_list" => {
+            let base = node
+                .child_by_field_name("path")
+                .map(|n| node_text(n, src))
+                .unwrap_or_default();
+            let new_prefix = joined(&base);
+            let mut c = node.walk();
+            for child in node.children(&mut c) {
+                if child.kind() == "use_list" {
+                    collect_use_paths(child, src, &new_prefix, file_loc, range_id, out);
+                }
+            }
+        }
+        "use_list" => {
+            let mut c = node.walk();
+            for child in node.children(&mut c) {
+                if child.is_named() {
+                    collect_use_paths(child, src, prefix, file_loc, range_id, out);
+                }
+            }
+        }
+        _ => {
+            let text = node_text(node, src);
+            if !text.is_empty() {
+                out.push(ImportFact::new(
+                    file_loc,
+                    ImportKind::Use,
+                    &joined(&text),
+                    None,
+                    range_id,
+                ));
+            }
+        }
+    }
 }
 
 /// Parse the `visibility_modifier` child of a node and return a [`Visibility`].
@@ -380,6 +469,8 @@ pub fn walk_file(path: &str, src: &[u8]) -> FileExtract {
     let mut error_count: u32 = 0;
     let mut ranges: Vec<RangeFact> = Vec::new();
     let mut symbols: Vec<SymbolFact> = Vec::new();
+    let mut imports: Vec<ImportFact> = Vec::new();
+    let mut refs: Vec<RefOccurrenceFact> = Vec::new();
 
     // Whole-file range (always first).
     if byte_len == 0 {
@@ -495,6 +586,78 @@ pub fn walk_file(path: &str, src: &[u8]) -> FileExtract {
             }
         }
 
+        // --- Import emission ---
+        if kind == "use_declaration" {
+            if let Some(arg) = node.child_by_field_name("argument") {
+                let r = mk_range(file_loc, node, &line_index);
+                let range_id = r.id;
+                ranges.push(r);
+                collect_use_paths(arg, src, "", file_loc, range_id, &mut imports);
+            }
+        } else if kind == "extern_crate_declaration" {
+            let r = mk_range(file_loc, node, &line_index);
+            let rid = r.id;
+            ranges.push(r);
+            let name = node
+                .child_by_field_name("name")
+                .map(|n| node_text(n, src))
+                .unwrap_or_else(|| node_text(node, src));
+            imports.push(ImportFact::new(
+                file_loc,
+                ImportKind::ExternCrate,
+                &name,
+                None,
+                rid,
+            ));
+        }
+
+        // --- Reference occurrence emission ---
+        // Best-effort enclosing symbol = nearest scope-pushing symbol. Phase 03
+        // refines the precise enclosing function via range containment.
+        let enclosing = scope_stack.last().and_then(|f| f.symbol_id);
+        match kind {
+            "call_expression" => {
+                if let Some(callee) = node.child_by_field_name("function") {
+                    let r = mk_range(file_loc, callee, &line_index);
+                    let rid = r.id;
+                    ranges.push(r);
+                    refs.push(RefOccurrenceFact::new(
+                        file_loc,
+                        &node_text(callee, src),
+                        RefKind::CallCallee,
+                        rid,
+                        enclosing,
+                    ));
+                }
+            }
+            "macro_invocation" => {
+                let mac = node.child_by_field_name("macro").unwrap_or(node);
+                let r = mk_range(file_loc, mac, &line_index);
+                let rid = r.id;
+                ranges.push(r);
+                refs.push(RefOccurrenceFact::new(
+                    file_loc,
+                    &node_text(mac, src),
+                    RefKind::MacroInvoke,
+                    rid,
+                    enclosing,
+                ));
+            }
+            "type_identifier" | "scoped_type_identifier" => {
+                let r = mk_range(file_loc, node, &line_index);
+                let rid = r.id;
+                ranges.push(r);
+                refs.push(RefOccurrenceFact::new(
+                    file_loc,
+                    &node_text(node, src),
+                    RefKind::TypeRef,
+                    rid,
+                    enclosing,
+                ));
+            }
+            _ => {}
+        }
+
         // Advance cursor: depth-first pre-order.
         if cursor.goto_first_child() {
             depth += 1;
@@ -559,8 +722,8 @@ pub fn walk_file(path: &str, src: &[u8]) -> FileExtract {
         file,
         ranges,
         symbols,
-        imports: Vec::new(),
-        refs: Vec::new(),
+        imports,
+        refs,
     }
 }
 
@@ -874,8 +1037,14 @@ mod tests {
         let src = "use std::collections::HashMap;\nfn main() {}\n";
         let out = walk_file("src/m.rs", src.as_bytes());
         assert!(!out.symbols.is_empty(), "expected at least fn main");
-        assert!(out.imports.is_empty());
-        assert!(out.refs.is_empty());
+        // Task 5: the `use` declaration is now captured as an import.
+        assert!(
+            out.imports
+                .iter()
+                .any(|i| i.imported_path == "std::collections::HashMap"),
+            "imports: {:?}",
+            out.imports
+        );
     }
 
     #[test]

@@ -59,3 +59,58 @@ fn net_symbol_inventory() {
         .expect("decode");
     assert_eq!(d.visibility, codedb_extract::facts::Visibility::Private);
 }
+
+#[test]
+fn net_imports_and_refs() {
+    let src = include_bytes!("fixtures/sample_crate/src/net.rs");
+    let out = walk_file("src/net.rs", src);
+    // import: `use std::time::Duration;`
+    assert!(
+        out.imports
+            .iter()
+            .any(|i| i.imported_path == "std::time::Duration"),
+        "imports: {:?}",
+        out.imports
+            .iter()
+            .map(|i| &i.imported_path)
+            .collect::<Vec<_>>()
+    );
+    // call ref to `decode` (inside connect and inside test t)
+    let calls: Vec<&str> = out
+        .refs
+        .iter()
+        .filter(|r| r.kind == codedb_extract::facts::RefKind::CallCallee)
+        .map(|r| r.text.as_str())
+        .collect();
+    assert!(
+        calls.iter().any(|t| t.contains("decode")),
+        "calls: {:?}",
+        calls
+    );
+    // a reference mentioning the Duration type exists
+    assert!(
+        out.refs.iter().any(|r| r.text.contains("Duration")),
+        "refs missing Duration"
+    );
+}
+
+#[test]
+fn macro_invocation_is_flagged_no_fabricated_symbol() {
+    let src = include_bytes!("fixtures/sample_crate/src/macros.rs");
+    let out = walk_file("src/macros.rs", src);
+    // the println! invocation is recorded as a MacroInvoke occurrence
+    assert!(
+        out.refs
+            .iter()
+            .any(|r| r.kind == codedb_extract::facts::RefKind::MacroInvoke),
+        "expected a MacroInvoke ref"
+    );
+    // no symbol fabricated for macro-generated items: the only fn is `g`
+    let names: Vec<&str> = out.symbols.iter().map(|s| s.name.as_str()).collect();
+    assert!(names.contains(&"g"), "names: {:?}", names);
+    assert!(
+        !names.iter().any(|n| n.contains("println")),
+        "fabricated macro symbol: {:?}",
+        names
+    );
+}
