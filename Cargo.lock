@@ -207,6 +207,7 @@ dependencies = [
  "anyhow",
  "clap",
  "codedb-extract",
+ "codedb-resolve",
  "codedb-store",
  "tempfile",
 ]
@@ -223,6 +224,19 @@ dependencies = [
  "thiserror 1.0.69",
  "tree-sitter",
  "tree-sitter-rust",
+]
+
+[[package]]
+name = "codedb-resolve"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "codedb-extract",
+ "codedb-store",
+ "postcard",
+ "serde",
+ "tempfile",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
