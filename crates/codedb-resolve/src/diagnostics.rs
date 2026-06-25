@@ -106,7 +106,7 @@ mod tests {
 
     #[test]
     fn summary_lines_sorted_and_deterministic() {
-        let pairs = vec![
+        let pairs = [
             (EdgeKind::Calls, Confidence::Exact),
             (EdgeKind::Defines, Confidence::Syntactic),
             (EdgeKind::Calls, Confidence::Exact),
