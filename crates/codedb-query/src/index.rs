@@ -174,10 +174,15 @@ impl Indexes {
                 None => continue, // defensive: skip symbol with missing range
             };
 
-            // Compute depth by following the parent chain.
+            // Compute depth by following the parent chain (cycle-guarded so a
+            // corrupt snapshot with a parent cycle can never hang the build).
             let mut depth: u32 = 0;
             let mut cursor = sym.parent;
+            let mut seen = std::collections::HashSet::new();
             while let Some(parent_id) = cursor {
+                if !seen.insert(parent_id) {
+                    break; // cycle detected — stop counting
+                }
                 depth += 1;
                 cursor = symbols.get(&parent_id).and_then(|p| p.parent);
             }
@@ -240,7 +245,7 @@ impl Indexes {
                 edge_kind_ord(&a.kind)
                     .cmp(&edge_kind_ord(&b.kind))
                     .then_with(|| b.confidence.cmp(&a.confidence)) // Reverse(confidence)
-                    .then_with(|| a.edge_id.to_string().cmp(&b.edge_id.to_string()))
+                    .then_with(|| a.edge_id.cmp(&b.edge_id))
             });
         };
 
