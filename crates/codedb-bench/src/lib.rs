@@ -5,6 +5,7 @@
 pub mod baseline;
 pub mod codedb_arm;
 pub mod edit_stage;
+pub mod gate;
 pub mod ground_truth;
 pub mod metrics;
 pub mod replay;

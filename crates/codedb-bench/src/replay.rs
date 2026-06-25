@@ -13,7 +13,8 @@ use crate::types::{ReplayTask, TaskClass, TestSignal};
 // Error type
 // ---------------------------------------------------------------------------
 
-/// Errors that can occur while constructing replay tasks from git history.
+/// Errors that can occur while constructing replay tasks from git history,
+/// or during Phase 07 gate configuration validation.
 #[derive(Debug, thiserror::Error)]
 pub enum BenchError {
     /// An I/O error when spawning or reading a git subprocess.
@@ -25,6 +26,9 @@ pub enum BenchError {
     /// Subprocess output was not valid UTF-8.
     #[error("git output was not valid UTF-8: {0}")]
     Utf8(#[from] std::string::FromUtf8Error),
+    /// A Phase 07 gate configuration or anti-gaming assertion failed.
+    #[error("gate error: {0}")]
+    Gate(String),
 }
 
 // ---------------------------------------------------------------------------

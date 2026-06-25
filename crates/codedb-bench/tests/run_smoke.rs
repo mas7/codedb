@@ -72,7 +72,10 @@ fn write_commit(repo: &std::path::Path, files: &[(&str, &str)], message: &str) -
         String::from_utf8_lossy(&commit.stderr)
     );
     let sha = out(&["rev-parse", "HEAD"]);
-    String::from_utf8(sha.stdout).expect("utf8").trim().to_owned()
+    String::from_utf8(sha.stdout)
+        .expect("utf8")
+        .trim()
+        .to_owned()
 }
 
 /// Build a synthetic Cargo crate repo with:
@@ -206,9 +209,15 @@ fn smoke_report_files_written_and_three_arms() {
 
     // -- render_table non-empty ----------------------------------------------
     let table = render_table(&report);
-    assert!(!table.is_empty(), "render_table must return a non-empty string");
+    assert!(
+        !table.is_empty(),
+        "render_table must return a non-empty string"
+    );
     assert!(table.contains("Overall"), "table must contain 'Overall'");
-    assert!(table.contains("codedb"), "table must contain arm name 'codedb'");
+    assert!(
+        table.contains("codedb"),
+        "table must contain arm name 'codedb'"
+    );
 
     drop(dir);
 }

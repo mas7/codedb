@@ -109,6 +109,13 @@ pub struct Report {
     pub overall: BTreeMap<String, ArmAggregate>,
     /// Flat per-task records in deterministic order (sorted by task_id, then arm).
     pub per_task: Vec<PerTaskRecord>,
+    /// BLAKE3 hex hash of the [`crate::gate::GateConfig`] under which this report was
+    /// produced.  `None` when the report was produced outside a formal gate run.
+    ///
+    /// The Phase 07 [`crate::gate::assert_preregistration_immutable`] check requires this
+    /// to equal `config_hash(&config).to_string()`, blocking post-hoc threshold changes.
+    #[serde(default)]
+    pub gate_config_hash: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -231,6 +238,7 @@ pub fn aggregate(records: &[PerTaskRecord], ci_seed: u64) -> Report {
         by_bucket,
         overall,
         per_task,
+        gate_config_hash: None,
     }
 }
 

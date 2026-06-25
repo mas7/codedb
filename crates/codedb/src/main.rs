@@ -5,6 +5,7 @@ use anyhow::Context;
 use clap::{Parser, Subcommand, ValueEnum};
 use codedb_bench::{
     edit_stage::MockEditor,
+    gate::{assert_preregistration_immutable, assert_split_honored, evaluate, GateConfig, Outcome},
     run::{repo_head_sha, run_benchmark, RunConfig},
 };
 use codedb_context::context::context_for_task;
@@ -102,6 +103,29 @@ enum Cmd {
     Bench {
         #[command(subcommand)]
         bench_cmd: BenchCmd,
+    },
+    /// Phase 07 gate evaluator: apply a frozen decision rule to a benchmark report.
+    Gate {
+        #[command(subcommand)]
+        gate_cmd: GateCmd,
+    },
+}
+
+/// Phase 07 gate sub-commands.
+#[derive(Subcommand)]
+enum GateCmd {
+    /// Evaluate a benchmark report against a pre-registered gate config.
+    ///
+    /// Runs the anti-gaming asserts first (split honoring + preregistration
+    /// immutability).  Prints outcome and per-criterion reasons.
+    /// Exits 0 for Pass, non-zero for Fail or Inconclusive (CI-usable).
+    Eval {
+        /// Path to the gate config JSON file.
+        #[arg(long)]
+        config: std::path::PathBuf,
+        /// Path to the benchmark report JSON file.
+        #[arg(long)]
+        report: std::path::PathBuf,
     },
 }
 
@@ -354,6 +378,40 @@ fn main() -> anyhow::Result<()> {
                 // Print the table.
                 println!("{}", codedb_bench::report::render_table(&report));
                 println!("report written to: {}", out.display());
+            }
+        },
+        Cmd::Gate { gate_cmd } => match gate_cmd {
+            GateCmd::Eval { config, report } => {
+                let config_bytes = std::fs::read(&config)
+                    .with_context(|| format!("read gate config {}", config.display()))?;
+                let gate_config: GateConfig = serde_json::from_slice(&config_bytes)
+                    .with_context(|| "parse gate config JSON")?;
+
+                let report_bytes = std::fs::read(&report)
+                    .with_context(|| format!("read report {}", report.display()))?;
+                let bench_report: codedb_bench::report::Report =
+                    serde_json::from_slice(&report_bytes).with_context(|| "parse report JSON")?;
+
+                // Anti-gaming asserts — a failure voids the run.
+                if let Err(e) = assert_split_honored(&gate_config) {
+                    eprintln!("VOIDED RUN: split check failed: {e}");
+                    std::process::exit(2);
+                }
+                if let Err(e) = assert_preregistration_immutable(&gate_config, &bench_report) {
+                    eprintln!("VOIDED RUN: preregistration immutability check failed: {e}");
+                    std::process::exit(2);
+                }
+
+                let decision = evaluate(&gate_config, &bench_report);
+                println!("Outcome: {:?}", decision.outcome);
+                for reason in &decision.reasons {
+                    println!("  {reason}");
+                }
+
+                match decision.outcome {
+                    Outcome::Pass => std::process::exit(0),
+                    _ => std::process::exit(1),
+                }
             }
         },
         Cmd::Context {
