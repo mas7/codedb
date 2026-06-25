@@ -8,3 +8,5 @@ pub mod pack;
 pub mod packet;
 pub mod rank;
 pub mod seed;
+
+pub use seed::extract_identifiers;
