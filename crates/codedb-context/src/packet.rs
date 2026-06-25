@@ -76,7 +76,11 @@ pub struct PackedItem {
     pub name_path: String,
     /// File path relative to the workspace root.
     pub file: String,
-    /// Byte range `(start, end)` within `file`.
+    /// Byte range `(start, end)` of the full definition span within `file`.
+    ///
+    /// Always refers to the full def span regardless of `mode`, so callers can
+    /// locate the symbol.  For `FullBody` items this is also the authoritative
+    /// content range.  For `Signature` items use `text` instead.
     pub byte_range: (u32, u32),
     /// How much source to include.
     pub mode: SliceMode,
@@ -85,7 +89,16 @@ pub struct PackedItem {
     /// Graph path from the nearest seed that justified including this item.
     pub why: Vec<EdgeStep>,
     /// Estimated token cost for the included slice.
+    ///
+    /// Equals `est_tokens(text.len())` for `Signature` items and
+    /// `est_tokens(byte_range.1 - byte_range.0)` for `FullBody` items.
     pub est_tokens: u32,
+    /// The exact content spent for `Signature` items.
+    ///
+    /// `None` for `FullBody` items, where `byte_range` over the snapshot file
+    /// is authoritative.  For `Signature` items this contains the signature
+    /// string whose byte length drives `est_tokens`.
+    pub text: Option<String>,
 }
 
 /// A diagnostic flag attached to the packet.
@@ -175,6 +188,7 @@ mod tests {
                     confidence: Confidence::Exact,
                 }],
                 est_tokens: 512,
+                text: None,
             }],
             flags: vec![],
             advisory_seeds: vec![],

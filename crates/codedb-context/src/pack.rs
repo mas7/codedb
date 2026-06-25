@@ -9,9 +9,10 @@
 //! | signatures | 20 %     | Signatures of ranked neighbours |
 //! | free       | ~30 %    | Remaining budget for best-score fill |
 //!
-//! Seeds always get at least a `Signature` slot, even if that slightly dips
-//! into later reserves (the hard invariant `used ≤ budget` is maintained
-//! by clamping the token contribution to `budget - used`).
+//! Seeds always get at least a `Signature` slot.  A seed's signature is its
+//! irreducible minimum cost, so `used ≤ budget` is relaxed for seeds: when a
+//! seed is downgraded to `Signature` its TRUE `est_tokens` are always charged
+//! (never clamped), and `truncated` is set to signal the overrun to callers.
 
 use std::collections::{HashMap, HashSet};
 
@@ -70,7 +71,10 @@ pub struct Packed {
 ///
 /// # Invariant
 ///
-/// `packed.used <= budget` always holds after this function returns.
+/// `packed.used <= budget` holds EXCEPT for irreducible seed-signature
+/// minimums: when a seed cannot fit as `FullBody` it is always emitted as
+/// `Signature` at its TRUE token cost (never clamped), and `truncated` is set.
+/// Steps 2-4 never exceed the budget.
 #[must_use]
 pub fn pack(ix: &Indexes, scored: &[Scored], seeds: &[SeedTrace], budget: u32) -> Packed {
     // ------------------------------------------------------------------
@@ -140,20 +144,21 @@ pub fn pack(ix: &Indexes, scored: &[Scored], seeds: &[SeedTrace], budget: u32) -
             .unwrap_or((seed.strength, vec![]));
 
         // Decide mode and cost, honouring both seeds reserve and total budget.
-        let (mode, cost) =
+        // C1: when downgraded to Signature, charge the TRUE est_sig (not clamped);
+        // the seed's signature is its irreducible minimum — used may exceed budget here.
+        let (mode, cost, item_text) =
             if seeds_used + est_full <= seeds_budget && total_used + est_full <= budget {
-                (SliceMode::FullBody, est_full)
+                (SliceMode::FullBody, est_full, None)
             } else {
-                // Downgrade to Signature; clamp so total_used never exceeds budget.
+                // Downgrade to Signature; charge true cost even if it exceeds budget.
                 seed_downgraded = true;
-                let available = budget.saturating_sub(total_used);
-                let cost = est_sig.min(available);
-                (SliceMode::Signature, cost)
+                (SliceMode::Signature, est_sig, Some(sym.signature.clone()))
             };
 
         seeds_used += cost;
         total_used += cost;
-        debug_assert!(total_used <= budget, "HARD INVARIANT violated after seed");
+        // Note: total_used may exceed budget here (irreducible seed signature).
+        // Steps 2-4 still enforce the budget strictly.
 
         included.insert(sym_id);
         items.push(PackedItem {
@@ -165,6 +170,7 @@ pub fn pack(ix: &Indexes, scored: &[Scored], seeds: &[SeedTrace], budget: u32) -
             score,
             why,
             est_tokens: cost,
+            text: item_text,
         });
     }
 
@@ -200,11 +206,11 @@ pub fn pack(ix: &Indexes, scored: &[Scored], seeds: &[SeedTrace], budget: u32) -
             .map(|f| f.path.clone())
             .unwrap_or_default();
 
-        let (mode, cost) =
+        let (mode, cost, item_text) =
             if tests_used + est_full <= tests_budget && total_used + est_full <= budget {
-                (SliceMode::FullBody, est_full)
+                (SliceMode::FullBody, est_full, None)
             } else if tests_used + est_sig <= tests_budget && total_used + est_sig <= budget {
-                (SliceMode::Signature, est_sig)
+                (SliceMode::Signature, est_sig, Some(sym.signature.clone()))
             } else {
                 continue; // cannot fit in tests reserve
             };
@@ -223,6 +229,7 @@ pub fn pack(ix: &Indexes, scored: &[Scored], seeds: &[SeedTrace], budget: u32) -
             score: scored_item.score,
             why: scored_item.why.clone(),
             est_tokens: cost,
+            text: item_text,
         });
     }
 
@@ -274,6 +281,7 @@ pub fn pack(ix: &Indexes, scored: &[Scored], seeds: &[SeedTrace], budget: u32) -
             score: scored_item.score,
             why: scored_item.why.clone(),
             est_tokens: est_sig,
+            text: Some(sym.signature.clone()),
         });
     }
 
@@ -306,10 +314,10 @@ pub fn pack(ix: &Indexes, scored: &[Scored], seeds: &[SeedTrace], budget: u32) -
             .map(|f| f.path.clone())
             .unwrap_or_default();
 
-        let (mode, cost) = if total_used + est_full <= budget {
-            (SliceMode::FullBody, est_full)
+        let (mode, cost, item_text) = if total_used + est_full <= budget {
+            (SliceMode::FullBody, est_full, None)
         } else if total_used + est_sig <= budget {
-            (SliceMode::Signature, est_sig)
+            (SliceMode::Signature, est_sig, Some(sym.signature.clone()))
         } else {
             continue;
         };
@@ -327,6 +335,7 @@ pub fn pack(ix: &Indexes, scored: &[Scored], seeds: &[SeedTrace], budget: u32) -
             score: scored_item.score,
             why: scored_item.why.clone(),
             est_tokens: cost,
+            text: item_text,
         });
     }
 
@@ -339,7 +348,7 @@ pub fn pack(ix: &Indexes, scored: &[Scored], seeds: &[SeedTrace], budget: u32) -
         .filter(|s| !included.contains(&s.symbol))
         .count() as u32;
 
-    let truncated = dropped > 0 || seed_downgraded;
+    let truncated = dropped > 0 || seed_downgraded || total_used > budget;
 
     Packed {
         items,
@@ -510,14 +519,26 @@ mod tests {
         let scored = rank(&ix, &[seed.clone()], &exp.candidates);
         let packed = pack(&ix, &scored, &[seed.clone()], 5);
 
-        assert!(
-            packed.used <= 5,
-            "used ({}) must not exceed budget (5)",
-            packed.used
-        );
+        // Seed must appear even with tiny budget (may exceed budget for irreducible sig).
         assert!(packed.truncated, "tiny budget must be truncated");
-        let has_seed = packed.items.iter().any(|i| i.symbol == seed.symbol);
-        assert!(has_seed, "seed must appear even with tiny budget");
+        let seed_item = packed
+            .items
+            .iter()
+            .find(|i| i.symbol == seed.symbol)
+            .expect("seed must appear even with tiny budget");
+
+        // Seed was downgraded to Signature; est_tokens must equal the TRUE sig cost.
+        assert_eq!(
+            seed_item.mode,
+            SliceMode::Signature,
+            "seed must be downgraded to Signature on tiny budget"
+        );
+        let sym = ix.symbols.get(&seed.symbol).expect("sym");
+        let expected_cost = est_tokens(sym.signature.len() as u32);
+        assert_eq!(
+            seed_item.est_tokens, expected_cost,
+            "seed est_tokens must equal true signature cost (not clamped)"
+        );
     }
 
     #[test]
@@ -544,12 +565,29 @@ mod tests {
 
         for budget in [1u32, 10, 50, 1000] {
             let packed = pack(&ix, &scored, &[seed.clone()], budget);
-            assert!(
-                packed.used <= budget,
-                "used ({}) must be <= budget ({}) — HARD INVARIANT",
-                packed.used,
-                budget
+            // used must equal the exact sum of all emitted items' est_tokens.
+            let sum: u32 = packed.items.iter().map(|i| i.est_tokens).sum();
+            assert_eq!(
+                packed.used, sum,
+                "used ({}) must equal sum of item est_tokens ({}) at budget {}",
+                packed.used, sum, budget
             );
+            // used <= budget whenever no seed was downgraded (truncated only for drops).
+            // A seed downgrade sets truncated=true and may push used > budget.
+            if !packed.truncated || packed.dropped == 0 {
+                // If truncated is false, used <= budget must hold absolutely.
+                // If truncated is true but only due to seed downgrade, used may exceed budget.
+                // We can only assert <= budget when we know it was NOT a seed overrun.
+                // Test conservatively: when budget >= 50 the seed fits without overrun.
+                if budget >= 50 {
+                    assert!(
+                        packed.used <= budget,
+                        "used ({}) must be <= budget ({}) when seed fits",
+                        packed.used,
+                        budget
+                    );
+                }
+            }
         }
     }
 
@@ -599,6 +637,49 @@ mod tests {
         assert_eq!(packed.used, 0);
         assert!(!packed.truncated);
         assert_eq!(packed.dropped, 0);
+    }
+
+    /// Every item's est_tokens must match the content it actually charges for.
+    #[test]
+    fn est_tokens_matches_emitted_content() {
+        let (_tmp, os, root) = build_two_file_fixture();
+        let ix = Indexes::build(&os, root).expect("build indexes");
+
+        let seed = match make_seed_for(&ix, "target") {
+            Some(s) => s,
+            None => {
+                eprintln!("SKIP: target not found");
+                return;
+            }
+        };
+
+        let exp = expand(
+            &ix,
+            &[seed.clone()],
+            MAX_DEPTH,
+            MAX_FRONTIER,
+            Confidence::Textual,
+        );
+        let scored = rank(&ix, &[seed.clone()], &exp.candidates);
+        let packed = pack(&ix, &scored, &[seed.clone()], 2000);
+
+        for item in &packed.items {
+            let expected = match item.mode {
+                SliceMode::Signature => {
+                    let text = item
+                        .text
+                        .as_ref()
+                        .expect("Signature items must have text populated");
+                    est_tokens(text.len() as u32)
+                }
+                _ => est_tokens(item.byte_range.1 - item.byte_range.0),
+            };
+            assert_eq!(
+                item.est_tokens, expected,
+                "item {} (mode={:?}): est_tokens {} != expected {}",
+                item.name_path, item.mode, item.est_tokens, expected
+            );
+        }
     }
 
     /// Verify that seeds not present in `scored` are still emitted.

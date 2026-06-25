@@ -154,7 +154,10 @@ mod tests {
     use codedb_store::{read_current, ObjectStore};
     use std::process::Command;
 
+    use crate::expand::{expand, MAX_DEPTH, MAX_FRONTIER};
     use crate::packet::{SliceMode, TaskRequest};
+    use crate::rank::rank;
+    use crate::seed::seed;
 
     fn git(repo: &std::path::Path, args: &[&str]) {
         assert!(
@@ -308,10 +311,16 @@ mod tests {
         );
     }
 
-    /// Monotonicity: a stricter `confidence_floor` must produce ≤ items than a laxer one.
+    /// Monotonicity: a stricter `confidence_floor` expands to a subset of candidates.
+    ///
+    /// Item-count monotonicity over the PACKED output is NOT a true invariant under a
+    /// fixed budget (extra candidates can push others out).  The genuinely monotonic
+    /// object is the PRE-PACK candidate set: a stricter floor only adds skips, never
+    /// new edges, so `Exact.candidates.len() <= Textual.candidates.len()`.
     #[test]
     fn monotonic_confidence_floor() {
         let (_tmp, os, root) = build_two_file_fixture();
+        let ix = Indexes::build(&os, root).expect("build indexes");
 
         let exact_req = TaskRequest {
             confidence_floor: Confidence::Exact,
@@ -319,14 +328,46 @@ mod tests {
         };
         let textual_req = base_req();
 
-        let exact_packet = context_for_task(&os, root, &exact_req).expect("exact");
-        let textual_packet = context_for_task(&os, root, &textual_req).expect("textual");
+        let exact_seeds = seed(&ix, &exact_req);
+        let textual_seeds = seed(&ix, &textual_req);
+
+        let exact_exp = expand(
+            &ix,
+            &exact_seeds,
+            MAX_DEPTH,
+            MAX_FRONTIER,
+            Confidence::Exact,
+        );
+        let textual_exp = expand(
+            &ix,
+            &textual_seeds,
+            MAX_DEPTH,
+            MAX_FRONTIER,
+            Confidence::Textual,
+        );
 
         assert!(
-            exact_packet.items.len() <= textual_packet.items.len(),
-            "Exact floor ({} items) must produce ≤ items than Textual floor ({} items)",
-            exact_packet.items.len(),
-            textual_packet.items.len()
+            exact_exp.candidates.len() <= textual_exp.candidates.len(),
+            "Exact floor ({} candidates) must produce ≤ candidates than Textual floor ({} candidates)",
+            exact_exp.candidates.len(),
+            textual_exp.candidates.len()
+        );
+
+        // Ample-budget sanity check: with budget 2000 both fits should be under budget.
+        let exact_scored = rank(&ix, &exact_seeds, &exact_exp.candidates);
+        let textual_scored = rank(&ix, &textual_seeds, &textual_exp.candidates);
+        let exact_packet = crate::pack::pack(&ix, &exact_scored, &exact_seeds, 2000);
+        let textual_packet = crate::pack::pack(&ix, &textual_scored, &textual_seeds, 2000);
+        // Under ample budget both should fit without overrun (ample-budget-only assertion).
+        assert!(
+            exact_packet.used < 2000,
+            "ample budget: exact used ({}) should be < 2000",
+            exact_packet.used,
+        );
+        assert!(
+            textual_packet.used < 2000,
+            "ample budget: textual used ({}) should be < 2000",
+            textual_packet.used,
         );
     }
 

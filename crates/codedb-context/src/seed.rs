@@ -135,12 +135,14 @@ pub fn seed(ix: &Indexes, req: &TaskRequest) -> Vec<SeedTrace> {
     // ------------------------------------------------------------------
     let mut traces: Vec<SeedTrace> = map.into_values().collect();
 
-    // Sort: strength descending, name_path ascending for determinism.
+    // Sort: strength desc, name_path asc, then symbol hash asc as final tie-break
+    // to guarantee cross-process determinism when two symbols share strength and name.
     traces.sort_by(|a, b| {
         b.strength
             .partial_cmp(&a.strength)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.name_path.cmp(&b.name_path))
+            .then_with(|| a.symbol.cmp(&b.symbol))
     });
 
     traces.truncate(MAX_SEEDS);
@@ -737,5 +739,40 @@ mod tests {
         let tokens = tokenize("connect connect timeout timeout");
         let connect_count = tokens.iter().filter(|t| t.as_str() == "connect").count();
         assert_eq!(connect_count, 1, "duplicate tokens must be deduped");
+    }
+
+    /// The seed list must be identical across repeated calls (cross-process determinism).
+    ///
+    /// Two symbols with the same strength and name_path prefix would previously rely on
+    /// HashMap iteration order.  The hash tie-break in the sort eliminates that.
+    #[test]
+    fn seed_output_is_deterministic() {
+        let (_tmp, os, root) = build_fixture();
+        let ix = Indexes::build(&os, root).expect("build indexes");
+
+        // Include both connect and disconnect so we get multiple seeds with equal strength.
+        let req = TaskRequest {
+            text: "connect disconnect process run".to_owned(),
+            cursor: None,
+            explicit_symbols: vec![],
+            token_budget: 4096,
+            confidence_floor: codedb_resolve::Confidence::Textual,
+        };
+
+        let seeds_a = seed(&ix, &req);
+        let seeds_b = seed(&ix, &req);
+
+        assert_eq!(
+            seeds_a.len(),
+            seeds_b.len(),
+            "repeated calls must return same number of seeds"
+        );
+        for (a, b) in seeds_a.iter().zip(seeds_b.iter()) {
+            assert_eq!(
+                a.symbol, b.symbol,
+                "seed order must be identical across calls: {:?} vs {:?}",
+                a.name_path, b.name_path
+            );
+        }
     }
 }
