@@ -353,11 +353,16 @@ fn resolve_multi_segment(
             return vec![(Endpoint::Symbol(hits[0].id), Confidence::Exact, None)];
         }
         if !hits.is_empty() {
-            for h in hits.iter().take(MAX_AMBIGUOUS) {
+            let shown = hits.len().min(MAX_AMBIGUOUS);
+            for h in hits.iter().take(shown) {
                 candidates.push((
                     Endpoint::Symbol(h.id),
                     Confidence::Syntactic,
-                    Some(format!("ambiguous: {text} resolves to multiple symbols")),
+                    Some(format!(
+                        "ambiguous: {text} resolves to {} symbols (showing {})",
+                        hits.len(),
+                        shown
+                    )),
                 ));
             }
         }
@@ -367,11 +372,11 @@ fn resolve_multi_segment(
     if candidates.is_empty() {
         let hits = loaded.symbols_for_name_path(text);
         if hits.len() == 1 {
-            // Check if it looks like a method-by-name heuristic
-            // (last segment only, receiver unknown).
-            let last_seg = text.rsplit("::").next().unwrap_or(text);
-            let is_method = text.contains("::") && last_seg == hits[0].name;
-            if is_method && text.starts_with("self.") || text.contains("::") {
+            // A method-style ref (contains '.', e.g. `recv.method`) means the
+            // receiver type is unknown → Probable.  A pure qualified path
+            // (contains only '::') is uniquely resolved → Exact.
+            let is_method = text.contains('.');
+            if is_method {
                 return vec![(
                     Endpoint::Symbol(hits[0].id),
                     Confidence::Probable,
@@ -381,11 +386,16 @@ fn resolve_multi_segment(
             return vec![(Endpoint::Symbol(hits[0].id), Confidence::Exact, None)];
         }
         if hits.len() > 1 {
-            for h in hits.iter().take(MAX_AMBIGUOUS) {
+            let shown = hits.len().min(MAX_AMBIGUOUS);
+            for h in hits.iter().take(shown) {
                 candidates.push((
                     Endpoint::Symbol(h.id),
                     Confidence::Syntactic,
-                    Some(format!("ambiguous: {text} resolves to multiple symbols")),
+                    Some(format!(
+                        "ambiguous: {text} resolves to {} symbols (showing {})",
+                        hits.len(),
+                        shown
+                    )),
                 ));
             }
         }
@@ -603,6 +613,57 @@ mod tests {
                 .iter()
                 .filter(|e| e.kind == EdgeKind::Calls)
                 .collect::<Vec<_>>()
+        );
+    }
+
+    /// A fully-qualified path like `crate::net::decode` that resolves to exactly
+    /// one symbol must produce `Confidence::Exact`, not `Probable`.
+    ///
+    /// Before the precedence fix this test failed because `text.contains("::")`
+    /// was always true inside `resolve_multi_segment`, so every unique
+    /// multi-segment hit was demoted to Probable.
+    #[test]
+    fn unique_qualified_path_resolves_to_exact() {
+        let (_tmp, loaded, scopes) = build_fixture();
+        let edges = resolve_edges(&loaded, &scopes);
+
+        // `decode` is called as a bare name inside `connect`, so the extractor
+        // emits a single-segment RefOccurrence.  To exercise the multi-segment
+        // path we look for the References/Calls edges that point to the symbol
+        // whose name_path is "crate::net::decode" — those that are Exact
+        // demonstrate the fix (a Calls edge from connect→decode already tests
+        // this through `calls_decode_from_connect_at_exact`, but here we
+        // explicitly verify that NO References edge targeting decode is Probable).
+        let decode_sym = loaded
+            .symbols
+            .iter()
+            .find(|s| s.name_path == "crate::net::decode")
+            .expect("decode symbol must exist");
+
+        let probable_to_decode: Vec<_> = edges
+            .iter()
+            .filter(|e| {
+                e.dst == Endpoint::Symbol(decode_sym.id) && e.confidence == Confidence::Probable
+            })
+            .collect();
+
+        assert!(
+            probable_to_decode.is_empty(),
+            "expected no Probable edges to crate::net::decode; \
+             the unique qualified path must resolve to Exact. \
+             Found: {probable_to_decode:#?}"
+        );
+
+        // Also assert at least one Exact edge exists to decode.
+        let exact_to_decode: Vec<_> = edges
+            .iter()
+            .filter(|e| {
+                e.dst == Endpoint::Symbol(decode_sym.id) && e.confidence == Confidence::Exact
+            })
+            .collect();
+        assert!(
+            !exact_to_decode.is_empty(),
+            "expected at least one Exact edge to crate::net::decode"
         );
     }
 

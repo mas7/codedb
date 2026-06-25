@@ -148,7 +148,9 @@ mod tests {
         assert!(!loaded.refs.is_empty(), "refs loaded");
         // name_path index resolves a known symbol
         assert!(
-            loaded.symbols_for_name_path("crate::net::decode").len() >= 1,
+            !loaded
+                .symbols_for_name_path("crate::net::decode")
+                .is_empty(),
             "decode resolvable"
         );
         // a symbol's def_range resolves through the range index
