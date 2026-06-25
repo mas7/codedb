@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 codedb-store = { path = "../codedb-store" }
 codedb-extract = { path = "../codedb-extract" }
+codedb-resolve = { path = "../codedb-resolve" }
 clap.workspace = true
 anyhow.workspace = true
 

@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 use anyhow::Context;
 use clap::{Parser, Subcommand};
+use codedb_resolve::{resolve_snapshot, ResolveOpts};
 use codedb_store::{gc, read_current, Manifest, ObjectStore, Snapshot};
 use std::path::PathBuf;
 
@@ -31,6 +32,17 @@ enum Cmd {
         /// The git commit/ref to extract (e.g. `HEAD` or a SHA).
         #[arg(long)]
         commit: String,
+    },
+    /// Resolve edges from the current Phase-02 snapshot and publish a self-contained Phase-03 snapshot.
+    Resolve {
+        /// The store directory.
+        store: PathBuf,
+        /// Discard edges with confidence below Probable.
+        #[arg(long)]
+        strict: bool,
+        /// Depth for TestsCovers transitive derivation.
+        #[arg(long, default_value_t = 2)]
+        test_depth: usize,
     },
 }
 
@@ -78,6 +90,18 @@ fn main() -> anyhow::Result<()> {
                 "files:{} symbols:{} ranges:{} imports:{} refs:{}",
                 stats.files, stats.symbols, stats.ranges, stats.imports, stats.refs
             );
+        }
+        Cmd::Resolve {
+            store,
+            strict,
+            test_depth,
+        } => {
+            let (root, stats) = resolve_snapshot(&store, ResolveOpts { strict, test_depth })
+                .with_context(|| format!("resolve {}", store.display()))?;
+            println!("resolved snapshot {root}");
+            for line in stats.summary_lines() {
+                println!("{line}");
+            }
         }
     }
     Ok(())
