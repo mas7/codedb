@@ -311,12 +311,12 @@ mod tests {
         // Get all candidates via expansion.
         let exp = expand(
             &ix,
-            &[seed.clone()],
+            std::slice::from_ref(&seed),
             MAX_DEPTH,
             MAX_FRONTIER,
             Confidence::Unknown,
         );
-        let ranked = rank(&ix, &[seed.clone()], &exp.candidates);
+        let ranked = rank(&ix, std::slice::from_ref(&seed), &exp.candidates);
 
         // If there's a test candidate with TestsCovers edge, it should rank above
         // an equal-path-weight non-test candidate (bonus of 0.1).
@@ -353,14 +353,14 @@ mod tests {
 
         let exp = expand(
             &ix,
-            &[seed.clone()],
+            std::slice::from_ref(&seed),
             MAX_DEPTH,
             MAX_FRONTIER,
             Confidence::Unknown,
         );
 
-        let r1 = rank(&ix, &[seed.clone()], &exp.candidates);
-        let r2 = rank(&ix, &[seed.clone()], &exp.candidates);
+        let r1 = rank(&ix, std::slice::from_ref(&seed), &exp.candidates);
+        let r2 = rank(&ix, std::slice::from_ref(&seed), &exp.candidates);
 
         assert_eq!(
             r1.len(),
@@ -394,12 +394,12 @@ mod tests {
 
         let exp = expand(
             &ix,
-            &[seed.clone()],
+            std::slice::from_ref(&seed),
             MAX_DEPTH,
             MAX_FRONTIER,
             Confidence::Unknown,
         );
-        let ranked = rank(&ix, &[seed.clone()], &exp.candidates);
+        let ranked = rank(&ix, std::slice::from_ref(&seed), &exp.candidates);
 
         // The seed itself should appear (depth 0, path_weight = strength = 1.0).
         let seed_scored = ranked.iter().find(|s| s.symbol == seed.symbol);

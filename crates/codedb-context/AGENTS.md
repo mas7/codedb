@@ -22,6 +22,21 @@ sent to an LLM.
 `codedb-store`, `codedb-extract`, `codedb-resolve`, `codedb-query`, `serde`, `serde_json`.
 No async, no network, no GPU. Dev: `tempfile`.
 
+## v1 limitations (document for Phase 06 benchmark)
+
+- **Structural-only**: no embeddings, no semantic similarity. Seeds are matched by name (explicit)
+  or lexical token overlap (task text). Context relevance is purely graph-structural.
+- **`self.method()` receiver calls do not resolve to local symbols**: the resolver does not yet
+  emit Calls edges for method calls using `self` as the receiver — only top-level `fn` calls and
+  qualified-path calls (`Type::method()`) produce Exact/Probable Calls edges.
+- **Token estimator = chars/4**: `est_tokens(byte_len) = ceil(byte_len / 4)`. The Phase 06
+  benchmark tokenizer MUST use the same formula (or record the delta) to make budgets comparable.
+- **`advisory_seeds` is always `[]`**: this field is the v4 flowerRAG seam; it is reserved and
+  intentionally empty in v1.
+- **`MacroOpaque` flag requires a macro-call fixture**: the two-file and connect/disconnect
+  fixtures do not produce Opaque endpoints. A `vec![]` or proc-macro fixture is needed to
+  exercise this flag path. See `TODO(phase06-fixture)` in `tests/properties.rs`.
+
 ## Lint policy
 
 `#![forbid(unsafe_code)]`; `#![cfg_attr(not(test), deny(clippy::unwrap_used))]`; every `pub` item

@@ -475,13 +475,13 @@ mod tests {
 
         let exp = expand(
             &ix,
-            &[seed.clone()],
+            std::slice::from_ref(&seed),
             MAX_DEPTH,
             MAX_FRONTIER,
             Confidence::Textual,
         );
-        let scored = rank(&ix, &[seed.clone()], &exp.candidates);
-        let packed = pack(&ix, &scored, &[seed.clone()], 2000);
+        let scored = rank(&ix, std::slice::from_ref(&seed), &exp.candidates);
+        let packed = pack(&ix, &scored, std::slice::from_ref(&seed), 2000);
 
         let target_item = packed
             .items
@@ -511,13 +511,13 @@ mod tests {
 
         let exp = expand(
             &ix,
-            &[seed.clone()],
+            std::slice::from_ref(&seed),
             MAX_DEPTH,
             MAX_FRONTIER,
             Confidence::Textual,
         );
-        let scored = rank(&ix, &[seed.clone()], &exp.candidates);
-        let packed = pack(&ix, &scored, &[seed.clone()], 5);
+        let scored = rank(&ix, std::slice::from_ref(&seed), &exp.candidates);
+        let packed = pack(&ix, &scored, std::slice::from_ref(&seed), 5);
 
         // Seed must appear even with tiny budget (may exceed budget for irreducible sig).
         assert!(packed.truncated, "tiny budget must be truncated");
@@ -556,15 +556,15 @@ mod tests {
 
         let exp = expand(
             &ix,
-            &[seed.clone()],
+            std::slice::from_ref(&seed),
             MAX_DEPTH,
             MAX_FRONTIER,
             Confidence::Textual,
         );
-        let scored = rank(&ix, &[seed.clone()], &exp.candidates);
+        let scored = rank(&ix, std::slice::from_ref(&seed), &exp.candidates);
 
         for budget in [1u32, 10, 50, 1000] {
-            let packed = pack(&ix, &scored, &[seed.clone()], budget);
+            let packed = pack(&ix, &scored, std::slice::from_ref(&seed), budget);
             // used must equal the exact sum of all emitted items' est_tokens.
             let sum: u32 = packed.items.iter().map(|i| i.est_tokens).sum();
             assert_eq!(
@@ -606,15 +606,15 @@ mod tests {
 
         let exp = expand(
             &ix,
-            &[seed.clone()],
+            std::slice::from_ref(&seed),
             MAX_DEPTH,
             MAX_FRONTIER,
             Confidence::Textual,
         );
-        let scored = rank(&ix, &[seed.clone()], &exp.candidates);
+        let scored = rank(&ix, std::slice::from_ref(&seed), &exp.candidates);
 
-        let p1 = pack(&ix, &scored, &[seed.clone()], 2000);
-        let p2 = pack(&ix, &scored, &[seed.clone()], 2000);
+        let p1 = pack(&ix, &scored, std::slice::from_ref(&seed), 2000);
+        let p2 = pack(&ix, &scored, std::slice::from_ref(&seed), 2000);
 
         assert_eq!(
             p1.items.len(),
@@ -655,13 +655,13 @@ mod tests {
 
         let exp = expand(
             &ix,
-            &[seed.clone()],
+            std::slice::from_ref(&seed),
             MAX_DEPTH,
             MAX_FRONTIER,
             Confidence::Textual,
         );
-        let scored = rank(&ix, &[seed.clone()], &exp.candidates);
-        let packed = pack(&ix, &scored, &[seed.clone()], 2000);
+        let scored = rank(&ix, std::slice::from_ref(&seed), &exp.candidates);
+        let packed = pack(&ix, &scored, std::slice::from_ref(&seed), 2000);
 
         for item in &packed.items {
             let expected = match item.mode {
@@ -697,7 +697,7 @@ mod tests {
         };
 
         // Pass empty scored — seed should still appear.
-        let packed = pack(&ix, &[], &[seed.clone()], 2000);
+        let packed = pack(&ix, &[], std::slice::from_ref(&seed), 2000);
         let has_seed = packed.items.iter().any(|i| i.symbol == seed.symbol);
         assert!(has_seed, "seed must appear even when scored is empty");
     }

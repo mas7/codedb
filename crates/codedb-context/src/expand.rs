@@ -554,7 +554,7 @@ mod tests {
         // First, verify that uncapped expansion produces at least 2 non-seed candidates.
         let exp_full = expand(
             &ix,
-            &[seed.clone()],
+            std::slice::from_ref(&seed),
             MAX_DEPTH,
             MAX_FRONTIER,
             Confidence::Unknown,

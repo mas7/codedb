@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 use anyhow::Context;
 use clap::{Parser, Subcommand, ValueEnum};
+use codedb_context::context::context_for_task;
+use codedb_context::packet::TaskRequest;
 use codedb_query::{
     index::Indexes,
     query::{callees, callers, imports, references, symbol_at, tests_for},
@@ -71,6 +73,26 @@ enum Cmd {
         #[arg(long, default_value_t = 1000)]
         limit: usize,
     },
+    /// Build a context packet for a task (seed → expand → rank → pack).
+    Context {
+        /// The store directory.
+        store: PathBuf,
+        /// Free-text task description.
+        #[arg(long)]
+        task: String,
+        /// Explicit symbol name paths to seed from (repeatable).
+        #[arg(long = "symbol")]
+        symbols: Vec<String>,
+        /// Cursor position as `<file>:<byte>` (e.g. `src/lib.rs:42`).
+        #[arg(long)]
+        cursor: Option<String>,
+        /// Maximum token budget for the packed context.
+        #[arg(long, default_value_t = 4000)]
+        budget: u32,
+        /// Minimum edge confidence to traverse.
+        #[arg(long, default_value = "probable")]
+        min_confidence: ConfidenceArg,
+    },
 }
 
 /// The kind of query to run.
@@ -101,6 +123,8 @@ enum ConfidenceArg {
     Syntactic,
     /// All matches including textual.
     Textual,
+    /// Include unknown-confidence edges.
+    Unknown,
 }
 
 impl From<ConfidenceArg> for Confidence {
@@ -110,6 +134,7 @@ impl From<ConfidenceArg> for Confidence {
             ConfidenceArg::Probable => Confidence::Probable,
             ConfidenceArg::Syntactic => Confidence::Syntactic,
             ConfidenceArg::Textual => Confidence::Textual,
+            ConfidenceArg::Unknown => Confidence::Unknown,
         }
     }
 }
@@ -232,6 +257,45 @@ fn main() -> anyhow::Result<()> {
             };
 
             println!("{json}");
+        }
+        Cmd::Context {
+            store,
+            task,
+            symbols,
+            cursor,
+            budget,
+            min_confidence,
+        } => {
+            let os = ObjectStore::open(&store)
+                .with_context(|| format!("open store {}", store.display()))?;
+            let root = read_current(&store)
+                .with_context(|| format!("read current snapshot in {}", store.display()))?;
+
+            // Parse optional cursor as "file:byte".
+            let cursor_parsed = cursor
+                .as_deref()
+                .map(|s| {
+                    let (file, byte_str) = s.rsplit_once(':').ok_or_else(|| {
+                        anyhow::anyhow!("--cursor must be <file>:<byte>, got '{s}'")
+                    })?;
+                    let byte: u32 = byte_str.parse().with_context(|| {
+                        format!("--cursor byte '{byte_str}' is not a valid u32")
+                    })?;
+                    Ok::<_, anyhow::Error>((file.to_owned(), byte))
+                })
+                .transpose()?;
+
+            let req = TaskRequest {
+                text: task,
+                cursor: cursor_parsed,
+                explicit_symbols: symbols,
+                token_budget: budget,
+                confidence_floor: min_confidence.into(),
+            };
+
+            let packet =
+                context_for_task(&os, root, &req).with_context(|| "context_for_task failed")?;
+            println!("{}", serde_json::to_string_pretty(&packet)?);
         }
     }
     Ok(())
