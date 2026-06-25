@@ -216,6 +216,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "codedb-bench"
+version = "0.1.0"
+dependencies = [
+ "codedb-context",
+ "codedb-extract",
+ "codedb-query",
+ "codedb-resolve",
+ "codedb-store",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "codedb-context"
 version = "0.1.0"
 dependencies = [

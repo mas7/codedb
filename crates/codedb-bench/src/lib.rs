@@ -1,0 +1,6 @@
+//! CodeDB v1 git-replay benchmark instrument (harness + gate evaluator).
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
+pub mod tokens;
+pub mod types;
