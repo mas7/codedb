@@ -89,7 +89,7 @@ pub struct PackedItem {
 }
 
 /// A diagnostic flag attached to the packet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 pub enum FlagKind {
     /// A macro-generated region could not be expanded structurally.
     MacroOpaque,

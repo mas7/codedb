@@ -1,1 +1,350 @@
 //! Top-level orchestration: drives seed → expand → rank → pack for a [`TaskRequest`].
+//!
+//! The single public entry point [`context_for_task`] builds an [`Indexes`] view
+//! over the requested snapshot, runs the full pipeline, assembles diagnostic
+//! [`ContextFlag`]s, and returns a [`ContextPacket`] ready for the caller.
+
+use std::collections::HashSet;
+
+use codedb_query::index::Indexes;
+use codedb_store::{Hash, ObjectStore, StoreError};
+
+use crate::expand::{expand, SkipReason, MAX_DEPTH, MAX_FRONTIER};
+use crate::pack::pack;
+use crate::packet::{ContextFlag, ContextPacket, FlagKind, TaskRequest};
+use crate::rank::rank;
+use crate::seed::seed;
+
+/// Maximum number of skipped-edge flags emitted before summarizing.
+const MAX_SKIP_FLAGS: usize = 32;
+
+/// Build a [`ContextPacket`] for the given `req` over the snapshot rooted at `root`.
+///
+/// The pipeline is:
+/// 1. Build in-memory indexes from the snapshot.
+/// 2. Derive seed symbols from the request.
+/// 3. BFS-expand the graph from those seeds.
+/// 4. Score and rank the candidates.
+/// 5. Pack items into the token budget using the four-reserve strategy.
+/// 6. Assemble diagnostic flags.
+///
+/// # Errors
+///
+/// Returns [`StoreError`] if any segment or fact in the snapshot cannot be read
+/// or decoded.
+pub fn context_for_task(
+    os: &ObjectStore,
+    root: Hash,
+    req: &TaskRequest,
+) -> Result<ContextPacket, StoreError> {
+    // ------------------------------------------------------------------
+    // 1. Build indexes.
+    // ------------------------------------------------------------------
+    let ix = Indexes::build(os, root)?;
+
+    // ------------------------------------------------------------------
+    // 2. Seed.
+    // ------------------------------------------------------------------
+    let seeds = seed(&ix, req);
+
+    // ------------------------------------------------------------------
+    // 3. Expand.
+    // ------------------------------------------------------------------
+    let exp = expand(&ix, &seeds, MAX_DEPTH, MAX_FRONTIER, req.confidence_floor);
+
+    // ------------------------------------------------------------------
+    // 4. Rank.
+    // ------------------------------------------------------------------
+    let scored = rank(&ix, &seeds, &exp.candidates);
+
+    // ------------------------------------------------------------------
+    // 5. Pack.
+    // ------------------------------------------------------------------
+    let packed = pack(&ix, &scored, &seeds, req.token_budget);
+
+    // ------------------------------------------------------------------
+    // 6. Flags.
+    // ------------------------------------------------------------------
+    let mut flags: Vec<ContextFlag> = Vec::new();
+
+    // Skipped-edge flags — deduplicated by (kind, from).
+    let mut seen_skip: HashSet<(FlagKind, Hash)> = HashSet::new();
+
+    for skipped in &exp.skipped {
+        let flag_kind = match skipped.reason {
+            SkipReason::Unknown => FlagKind::MacroOpaque,
+            SkipReason::BelowFloor => FlagKind::LowConfidenceEdge,
+        };
+        let key = (flag_kind, skipped.from);
+        if seen_skip.insert(key) && flags.len() < MAX_SKIP_FLAGS {
+            let detail = format!(
+                "edge {:?}({:?}) from {} skipped: {:?}",
+                skipped.kind, skipped.confidence, skipped.from, skipped.reason,
+            );
+            flags.push(ContextFlag {
+                kind: flag_kind,
+                detail,
+                related: Some(skipped.from),
+            });
+        }
+    }
+
+    // Budget / truncation flag.
+    if exp.frontier_truncated || packed.truncated {
+        flags.push(ContextFlag {
+            kind: FlagKind::BudgetTruncated,
+            detail: format!(
+                "frontier_truncated={} packed.truncated={} dropped={}",
+                exp.frontier_truncated, packed.truncated, packed.dropped,
+            ),
+            related: None,
+        });
+    }
+
+    // AmbiguousResolution: any explicit symbol name that resolves to >1 id.
+    let mut seen_ambiguous: HashSet<String> = HashSet::new();
+    for name in &req.explicit_symbols {
+        if seen_ambiguous.contains(name) {
+            continue;
+        }
+        // Try by_name_path first (exact qualified match), then by_name.
+        let count = ix
+            .by_name_path
+            .get(name)
+            .map(|v| v.len())
+            .unwrap_or(0)
+            .max(ix.by_name.get(name).map(|v| v.len()).unwrap_or(0));
+        if count > 1 {
+            seen_ambiguous.insert(name.clone());
+            flags.push(ContextFlag {
+                kind: FlagKind::AmbiguousResolution,
+                detail: format!("symbol name '{}' resolved to {} candidates", name, count),
+                related: None,
+            });
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 7. Assemble packet.
+    // ------------------------------------------------------------------
+    Ok(ContextPacket {
+        task: req.text.clone(),
+        snapshot: root.to_string(),
+        git_commit: ix.git_commit.clone(),
+        budget: req.token_budget,
+        used_tokens: packed.used,
+        truncated: packed.truncated,
+        dropped_count: packed.dropped,
+        seeds,
+        items: packed.items,
+        flags,
+        advisory_seeds: vec![],
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codedb_extract::extract_commit;
+    use codedb_resolve::{resolve_snapshot, Confidence, ResolveOpts};
+    use codedb_store::{read_current, ObjectStore};
+    use std::process::Command;
+
+    use crate::packet::{SliceMode, TaskRequest};
+
+    fn git(repo: &std::path::Path, args: &[&str]) {
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(args)
+                .status()
+                .expect("git")
+                .success(),
+            "git {args:?} failed"
+        );
+    }
+
+    /// Build the two-file fixture: `src/a.rs` calls `target()` from `src/b.rs`.
+    fn build_two_file_fixture() -> (tempfile::TempDir, ObjectStore, Hash) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        let store = tmp.path().join("store");
+
+        std::fs::create_dir_all(repo.join("src")).expect("mkdir src");
+
+        // src/a.rs imports `target` from `src/b.rs` explicitly so the resolver
+        // can produce an Exact Calls edge (single-segment ref resolved via import).
+        std::fs::write(
+            repo.join("src/a.rs"),
+            b"use crate::b::target;\npub fn caller(){ target(); }\n",
+        )
+        .expect("write a.rs");
+
+        std::fs::write(repo.join("src/b.rs"), b"pub fn target(){}\n").expect("write b.rs");
+
+        // lib.rs: declare both modules so the resolver can traverse mod boundaries.
+        std::fs::write(repo.join("src/lib.rs"), b"pub mod a;\npub mod b;\n").expect("write lib.rs");
+
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "user.email", "t@e.com"]);
+        git(&repo, &["config", "user.name", "T"]);
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "init"]);
+
+        extract_commit(&repo, "HEAD", &store).expect("extract");
+        resolve_snapshot(
+            &store,
+            ResolveOpts {
+                strict: false,
+                test_depth: 2,
+            },
+        )
+        .expect("resolve");
+
+        let root = read_current(&store).expect("read_current");
+        let os = ObjectStore::open(&store).expect("open store");
+        (tmp, os, root)
+    }
+
+    fn base_req() -> TaskRequest {
+        TaskRequest {
+            text: String::new(),
+            cursor: None,
+            explicit_symbols: vec!["target".to_owned()],
+            token_budget: 2000,
+            confidence_floor: Confidence::Textual,
+        }
+    }
+
+    /// THE golden cross-file test: `caller` from `src/a.rs` must appear in the packet
+    /// when we seed on `target` from `src/b.rs`.  This proves the resolver fix end-to-end
+    /// (top-level fn→fn Calls edges now exist).
+    #[test]
+    fn cross_file_caller_included() {
+        let (_tmp, os, root) = build_two_file_fixture();
+        let packet = context_for_task(&os, root, &base_req()).expect("context_for_task");
+
+        // Find target item and caller item.
+        let target_item = packet
+            .items
+            .iter()
+            .find(|i| i.name_path.contains("target") && !i.name_path.contains("caller"));
+        let caller_item = packet.items.iter().find(|i| i.name_path.contains("caller"));
+
+        assert!(
+            target_item.is_some(),
+            "target must appear in items; items: {:?}",
+            packet
+                .items
+                .iter()
+                .map(|i| &i.name_path)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            caller_item.is_some(),
+            "caller must appear in items (cross-file connection); items: {:?}",
+            packet
+                .items
+                .iter()
+                .map(|i| &i.name_path)
+                .collect::<Vec<_>>()
+        );
+
+        // THE key assertion: caller and target live in different files.
+        let target_file = &target_item.unwrap().file;
+        let caller_file = &caller_item.unwrap().file;
+        assert_ne!(
+            target_file, caller_file,
+            "caller ({caller_file}) and target ({target_file}) must be in different files"
+        );
+    }
+
+    /// With ample budget the seed symbol (`target`) must be emitted as `FullBody`.
+    #[test]
+    fn target_seed_full_body() {
+        let (_tmp, os, root) = build_two_file_fixture();
+        let packet = context_for_task(&os, root, &base_req()).expect("context_for_task");
+
+        let target_item = packet
+            .items
+            .iter()
+            .find(|i| i.name_path.contains("target") && !i.name_path.contains("caller"))
+            .expect("target must appear in items");
+
+        assert_eq!(
+            target_item.mode,
+            SliceMode::FullBody,
+            "target seed must be FullBody with ample budget"
+        );
+    }
+
+    /// `used_tokens` must never exceed the budget.
+    #[test]
+    fn used_le_budget() {
+        let (_tmp, os, root) = build_two_file_fixture();
+        let packet = context_for_task(&os, root, &base_req()).expect("context_for_task");
+
+        assert!(
+            packet.used_tokens <= packet.budget,
+            "used_tokens ({}) must be <= budget ({})",
+            packet.used_tokens,
+            packet.budget
+        );
+    }
+
+    /// `advisory_seeds` is always empty in v1.
+    #[test]
+    fn advisory_seeds_empty() {
+        let (_tmp, os, root) = build_two_file_fixture();
+        let packet = context_for_task(&os, root, &base_req()).expect("context_for_task");
+        assert!(
+            packet.advisory_seeds.is_empty(),
+            "advisory_seeds must be empty in v1"
+        );
+    }
+
+    /// Monotonicity: a stricter `confidence_floor` must produce ≤ items than a laxer one.
+    #[test]
+    fn monotonic_confidence_floor() {
+        let (_tmp, os, root) = build_two_file_fixture();
+
+        let exact_req = TaskRequest {
+            confidence_floor: Confidence::Exact,
+            ..base_req()
+        };
+        let textual_req = base_req();
+
+        let exact_packet = context_for_task(&os, root, &exact_req).expect("exact");
+        let textual_packet = context_for_task(&os, root, &textual_req).expect("textual");
+
+        assert!(
+            exact_packet.items.len() <= textual_packet.items.len(),
+            "Exact floor ({} items) must produce ≤ items than Textual floor ({} items)",
+            exact_packet.items.len(),
+            textual_packet.items.len()
+        );
+    }
+
+    /// Snapshot and git_commit fields are populated.
+    #[test]
+    fn snapshot_and_git_commit_populated() {
+        let (_tmp, os, root) = build_two_file_fixture();
+        let packet = context_for_task(&os, root, &base_req()).expect("context_for_task");
+
+        assert!(!packet.snapshot.is_empty(), "snapshot must be non-empty");
+        assert!(
+            !packet.git_commit.is_empty(),
+            "git_commit must be non-empty"
+        );
+        assert_eq!(
+            packet.snapshot,
+            root.to_string(),
+            "snapshot must equal root hash"
+        );
+    }
+}
