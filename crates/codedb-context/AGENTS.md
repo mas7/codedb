@@ -26,9 +26,10 @@ No async, no network, no GPU. Dev: `tempfile`.
 
 - **Structural-only**: no embeddings, no semantic similarity. Seeds are matched by name (explicit)
   or lexical token overlap (task text). Context relevance is purely graph-structural.
-- **`self.method()` receiver calls do not resolve to local symbols**: the resolver does not yet
-  emit Calls edges for method calls using `self` as the receiver — only top-level `fn` calls and
-  qualified-path calls (`Type::method()`) produce Exact/Probable Calls edges.
+- **`self`-receiver calls resolve only to a Textual/External endpoint**: `self.method()` calls
+  resolve to a `Textual` Calls edge pointing at an `External` endpoint, not an `Exact`/`Probable`
+  edge to the local method definition. Dispatch to the concrete `impl` requires type inference
+  (deferred to Phase 07).
 - **Token estimator = chars/4**: `est_tokens(byte_len) = ceil(byte_len / 4)`. The Phase 06
   benchmark tokenizer MUST use the same formula (or record the delta) to make budgets comparable.
 - **`advisory_seeds` is always `[]`**: this field is the v4 flowerRAG seam; it is reserved and

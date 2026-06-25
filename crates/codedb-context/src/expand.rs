@@ -525,9 +525,9 @@ mod tests {
             }
         }
 
-        // At least the skipped edges (if any exist at all) should be there —
-        // the fixture uses Syntactic-level Calls edges typically.  We just check
-        // that we didn't put sub-Exact edges into candidates.
+        // This test asserts only the negative: no sub-floor edge leaked into candidates.
+        // Whether any edges were actually skipped depends on the fixture; this test
+        // does not assert that skips occurred (see properties.rs for that).
     }
 
     // -----------------------------------------------------------------------

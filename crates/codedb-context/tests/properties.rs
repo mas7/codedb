@@ -11,7 +11,7 @@
 
 use codedb_context::{
     context::context_for_task,
-    expand::{expand, MAX_DEPTH, MAX_FRONTIER},
+    expand::{expand, SkipReason, MAX_DEPTH, MAX_FRONTIER},
     pack::est_tokens,
     packet::{FlagKind, SliceMode, TaskRequest},
 };
@@ -60,6 +60,54 @@ fn build_two_file_fixture() -> (tempfile::TempDir, ObjectStore, Hash) {
     .expect("write a.rs");
     std::fs::write(repo.join("src/b.rs"), b"pub fn target() {}\n").expect("write b.rs");
     std::fs::write(repo.join("src/lib.rs"), b"pub mod a;\npub mod b;\n").expect("write lib.rs");
+
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "user.email", "t@e.com"]);
+    git(&repo, &["config", "user.name", "T"]);
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+
+    extract_commit(&repo, "HEAD", &store).expect("extract");
+    resolve_snapshot(
+        &store,
+        ResolveOpts {
+            strict: false,
+            test_depth: 2,
+        },
+    )
+    .expect("resolve");
+
+    let root = read_current(&store).expect("read_current");
+    let os = ObjectStore::open(&store).expect("open store");
+    (tmp, os, root)
+}
+
+/// Ambiguous bare-name fixture:
+/// - `src/lib.rs`: `pub mod b;\npub mod c;\npub mod a;\n`
+/// - `src/b.rs`: `pub fn target() {}\n`
+/// - `src/c.rs`: `pub fn target() {}\n`
+/// - `src/a.rs`: `pub fn caller() { target(); }\n`
+///
+/// `caller` calls `target` as a bare name with NO import.  Both `b::target`
+/// and `c::target` exist, so the resolver finds 0 local-file hits at step 4 of
+/// `resolve_single_segment` and falls through to `External @ Textual`.  The
+/// Calls edge `caller→target` is therefore `Textual`, which is below the `Exact`
+/// floor and will trigger a `LowConfidenceEdge` flag.
+fn build_ambiguous_fixture() -> (tempfile::TempDir, ObjectStore, Hash) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    let store = tmp.path().join("store");
+
+    std::fs::create_dir_all(repo.join("src")).expect("mkdir src");
+
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        b"pub mod b;\npub mod c;\npub mod a;\n",
+    )
+    .expect("write lib.rs");
+    std::fs::write(repo.join("src/b.rs"), b"pub fn target() {}\n").expect("write b.rs");
+    std::fs::write(repo.join("src/c.rs"), b"pub fn target() {}\n").expect("write c.rs");
+    std::fs::write(repo.join("src/a.rs"), b"pub fn caller() { target(); }\n").expect("write a.rs");
 
     git(&repo, &["init", "-q"]);
     git(&repo, &["config", "user.email", "t@e.com"]);
@@ -249,129 +297,100 @@ fn floor_monotonicity() {
 // 4. flag_surfacing
 // ---------------------------------------------------------------------------
 
-/// With `confidence_floor = Exact`, any edge with Probable/Syntactic/Textual
-/// confidence is below floor and must:
-/// (a) produce a `LowConfidenceEdge` flag, AND
-/// (b) the skipped edge's target must NOT appear in `items` solely via that edge
-///     (i.e. we don't fabricate an edge to pull in the target).
+/// Verifies `LowConfidenceEdge` flag surfacing using an ambiguous bare-name fixture.
 ///
-/// `MacroOpaque` requires an actual macro call (`foo!()` → Opaque endpoint).
-/// The two-file fixture uses no macros, so we cannot cheaply trigger it here.
-// TODO(phase06-fixture): add a macro-call fixture (e.g. `vec![]` as a callee)
-//   to exercise MacroOpaque once the extractor emits Opaque endpoints for macro expansions.
+/// The fixture has `src/a.rs`: `pub fn caller() { target(); }` with NO import,
+/// while both `src/b.rs` and `src/c.rs` each define `pub fn target() {}`.
+/// The resolver finds 0 same-file hits for bare `target` (step 4 of
+/// `resolve_single_segment`) and falls through to `External @ Textual`.
+/// The Calls edge `caller→target` is therefore `Textual`, which is below the
+/// `Exact` floor — triggering a `LowConfidenceEdge` flag unconditionally.
+///
+/// Assertions (all unconditional):
+/// (a) The BFS expansion with `Exact` floor produces at least one `BelowFloor` skip
+///     (non-vacuousness proof).
+/// (b) `context_for_task` emits at least one `LowConfidenceEdge` flag.
+/// (c) No symbol reachable only via the skipped edge appears in packed items.
+/// (d) `MacroOpaque` is absent (no-macro fixture).
 #[test]
 fn flag_surfacing_low_confidence_edge() {
-    let (_tmp, os, root) = build_two_file_fixture();
+    let (_tmp, os, root) = build_ambiguous_fixture();
+    let ix = Indexes::build(&os, root).expect("build indexes");
 
-    // seed on `target`, use Exact floor → any Probable/lower edges become skipped.
-    // The two-file fixture has a Calls(Probable or Syntactic) edge from `caller` → `target`
-    // emitted by the resolver; with floor=Exact those should be skipped.
+    // Build a seed for "caller".
+    let seed_slice: Vec<codedb_context::packet::SeedTrace> = ix
+        .by_name
+        .get("caller")
+        .and_then(|ids| ids.first().copied())
+        .map(|id| {
+            let name_path = ix
+                .symbols
+                .get(&id)
+                .map(|s| s.name_path.clone())
+                .unwrap_or_else(|| "caller".to_owned());
+            codedb_context::packet::SeedTrace {
+                symbol: id,
+                name_path,
+                source: codedb_context::packet::SeedSource::Explicit,
+                strength: 1.0,
+            }
+        })
+        .into_iter()
+        .collect();
+
+    assert!(
+        !seed_slice.is_empty(),
+        "fixture must contain a symbol named 'caller'"
+    );
+
+    // Step 1 — prove non-vacuous: Exact-floor expansion must produce at least one BelowFloor skip.
+    let exp = expand(&ix, &seed_slice, MAX_DEPTH, MAX_FRONTIER, Confidence::Exact);
+    assert!(
+        exp.skipped
+            .iter()
+            .any(|s| s.reason == SkipReason::BelowFloor),
+        "fixture must produce at least one below-floor skip with Exact floor on 'caller'"
+    );
+
+    // Step 2 — call context_for_task and assert LowConfidenceEdge unconditionally.
     let req = TaskRequest {
         text: String::new(),
         cursor: None,
-        explicit_symbols: vec!["target".to_owned()],
+        explicit_symbols: vec!["caller".to_owned()],
         token_budget: 4000,
         confidence_floor: Confidence::Exact,
     };
-
     let packet = context_for_task(&os, root, &req).expect("context_for_task");
-
-    // Collect which symbol hashes appear in items.
-    let item_symbols: std::collections::HashSet<Hash> =
-        packet.items.iter().map(|i| i.symbol).collect();
-
-    // For each LowConfidenceEdge flag, ensure the flagged symbol (the `from` end)
-    // is known, and that we can verify no ghost items were fabricated.
-    let low_conf_flags: Vec<_> = packet
-        .flags
-        .iter()
-        .filter(|f| f.kind == FlagKind::LowConfidenceEdge)
-        .collect();
-
-    // If the resolver produced any below-floor edges, we expect flags.
-    // We cannot guarantee the fixture always produces such edges (the resolver
-    // might emit only Exact for this simple two-file case), so we make a
-    // conditional assertion: IF any skipped edges exist, a flag must appear.
-    //
-    // Check via expanding manually to see if any edges were skipped.
-    let ix = Indexes::build(&os, root).expect("build indexes");
-    let seeds_for_check: Vec<codedb_context::packet::SeedTrace> = {
-        ix.by_name
-            .get("target")
-            .and_then(|ids| ids.first().copied())
-            .map(|id| {
-                let name_path = ix
-                    .symbols
-                    .get(&id)
-                    .map(|s| s.name_path.clone())
-                    .unwrap_or_default();
-                codedb_context::packet::SeedTrace {
-                    symbol: id,
-                    name_path,
-                    source: codedb_context::packet::SeedSource::Explicit,
-                    strength: 1.0,
-                }
-            })
-            .into_iter()
-            .collect()
-    };
-
-    let exp = expand(
-        &ix,
-        &seeds_for_check,
-        MAX_DEPTH,
-        MAX_FRONTIER,
-        Confidence::Exact,
+    assert!(
+        packet.flags.iter().any(|f| f.kind == FlagKind::LowConfidenceEdge),
+        "LowConfidenceEdge flag must be emitted when caller has ambiguous bare-name call below Exact floor; flags: {:?}",
+        packet.flags
     );
-    let below_floor_skipped: Vec<_> = exp
-        .skipped
-        .iter()
-        .filter(|s| s.reason == codedb_context::expand::SkipReason::BelowFloor)
-        .collect();
 
-    if below_floor_skipped.is_empty() {
-        // No below-floor edges in this fixture with Exact floor — that's OK.
-        // The flag_surfacing property still holds vacuously.
-        eprintln!(
-            "INFO flag_surfacing: no below-floor edges found; LowConfidenceEdge flag not required"
-        );
-    } else {
-        // At least one below-floor edge exists → at least one flag must appear.
+    // Step 3 — no-fabrication check: every packed item must be reachable via above-floor edges.
+    // Build the above-floor candidate set:
+    let above_floor_set: std::collections::HashSet<Hash> =
+        expand(&ix, &seed_slice, MAX_DEPTH, MAX_FRONTIER, Confidence::Exact)
+            .candidates
+            .iter()
+            .map(|c| c.symbol)
+            .collect();
+    for item in &packet.items {
         assert!(
-            !low_conf_flags.is_empty(),
-            "below-floor edges exist ({}) but no LowConfidenceEdge flag was emitted; flags: {:?}",
-            below_floor_skipped.len(),
-            packet.flags
+            above_floor_set.contains(&item.symbol),
+            "item {:?} is not in above-floor candidate set — fabricated edge?",
+            item.name_path
         );
-
-        // No fabricated edge: for each skipped edge, verify the target is absent
-        // from items UNLESS it was also reachable via an above-floor path.
-        // We verify this by checking that all item symbols were reached by the
-        // above-floor expansion (exp.candidates), not injected externally.
-        let candidate_set: std::collections::HashSet<Hash> =
-            exp.candidates.iter().map(|c| c.symbol).collect();
-        for sym in &item_symbols {
-            assert!(
-                candidate_set.contains(sym),
-                "item symbol {:?} is not in the above-floor candidate set — \
-                 this would indicate a fabricated edge",
-                sym
-            );
-        }
     }
 
-    // MacroOpaque: the two-file fixture has no macro calls → we cannot trigger it.
-    // TODO(phase06-fixture): add `vec![]` / custom macro fixture to exercise MacroOpaque.
-    let macro_flags: Vec<_> = packet
-        .flags
-        .iter()
-        .filter(|f| f.kind == FlagKind::MacroOpaque)
-        .collect();
-    // With no macros, MacroOpaque must not appear (no false positives).
+    // Note: AmbiguousResolution fires only on explicit_symbols names with >1 id hits.
+    // "caller" is unique, so it won't fire here. The sub-Exact edge arises from the
+    // bare-name call, not an ambiguous seed.
+
+    // MacroOpaque must not appear on a no-macro fixture.
     assert!(
-        macro_flags.is_empty(),
-        "MacroOpaque flags appeared on a no-macro fixture: {:?}",
-        macro_flags
+        packet.flags.iter().all(|f| f.kind != FlagKind::MacroOpaque),
+        "MacroOpaque must not appear on a no-macro fixture"
     );
 }
 

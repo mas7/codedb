@@ -397,11 +397,10 @@ mod tests {
         // Verify symbol_at actually finds something before testing seed().
         let sym_result = symbol_at(&ix, "src/net.rs", byte);
         if sym_result.items.is_empty() {
-            // symbol_at may not cover the name token if the range only covers
-            // the body braces — skip with a note rather than failing.
-            eprintln!(
-                "SKIP cursor test: symbol_at returned no hit at byte {} in src/net.rs; \
-                 ranges: {:?}",
+            panic!(
+                "cursor seed test: symbol_at found no symbol at byte {} in src/net.rs; \
+                 this byte must deterministically land inside 'connect'. \
+                 Ranges: {:?}",
                 byte,
                 ix.ranges_by_file
                     .get(ix.path_to_file.get("src/net.rs").expect("file id"))
@@ -410,7 +409,6 @@ mod tests {
                         .map(|e| (e.start, e.end, e.depth))
                         .collect::<Vec<_>>())
             );
-            return;
         }
 
         let req = TaskRequest {

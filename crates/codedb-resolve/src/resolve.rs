@@ -24,7 +24,7 @@
 //! | Multi-segment ref → >1 symbols (ambiguous)         | Syntactic   | yes (each)     |
 //! | Multi-segment ref → 0 known symbols                | Textual (External) | no        |
 //! | `MacroInvoke` ref → 0 candidates                  | Unknown (Opaque) | yes         |
-//! | Calls edge (enclosing_symbol present)              | same as References | same      |
+//! | Calls edge (innermost def_range encloser, or `enclosing_symbol` fallback) | same as References | same |
 
 use std::collections::HashMap;
 
@@ -314,7 +314,7 @@ fn resolve_ref_text(
     file_imports: &HashMap<Hash, HashMap<String, (String, bool)>>,
     kind: RefKind,
 ) -> Vec<(Endpoint, Confidence, Option<String>)> {
-    // Normalise: strip leading `self.` or trailing `()` that extractors sometimes emit.
+    // Normalise: trim leading/trailing whitespace.
     let text = text.trim();
 
     // Detect multi-segment: contains `::` or is `recv.method` style.
