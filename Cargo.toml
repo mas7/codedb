@@ -1,6 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["crates/codedb-store", "crates/codedb-extract", "crates/codedb"]
+members = [
+    "crates/codedb-store",
+    "crates/codedb-extract",
+    "crates/codedb-resolve",
+    "crates/codedb",
+]
 
 [workspace.package]
 version = "0.1.0"

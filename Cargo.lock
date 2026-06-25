@@ -226,6 +226,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "codedb-resolve"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "codedb-extract",
+ "codedb-store",
+ "postcard",
+ "serde",
+ "tempfile",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "codedb-store"
 version = "0.1.0"
 dependencies = [
