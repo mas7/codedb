@@ -5,3 +5,6 @@
 pub mod index;
 pub mod query;
 pub mod result;
+
+pub use index::{EdgeRef, Indexes, RangeEntry};
+pub use result::{QueryMeta, QueryOpts, QueryResult, Scope, SymbolRef};
