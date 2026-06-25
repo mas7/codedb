@@ -597,7 +597,7 @@ mod tests {
     /// Verify that surfaced_files and surfaced_symbols in a BTreeSet work correctly.
     #[test]
     fn surfaced_sets_populated() {
-        let items = vec![
+        let items = [
             SurfacedItem {
                 file: "src/a.rs".to_owned(),
                 byte_range: (0, 10),

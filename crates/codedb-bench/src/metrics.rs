@@ -1,0 +1,654 @@
+//! Metric primitives for the Phase 06 git-replay benchmark.
+//!
+//! All functions are deterministic: no unseeded RNG, no hash-map iteration order
+//! dependencies.  Where ordering matters (bucket breakdowns, bootstrap samples)
+//! the implementation uses `BTreeMap` or sorted `Vec`s.
+
+use std::collections::BTreeSet;
+
+use codedb_context::packet::ContextPacket;
+use codedb_resolve::EdgeKind;
+use codedb_store::Hash;
+
+use crate::types::{ReplayTask, SizeBucket, SurfacedItem};
+
+// ---------------------------------------------------------------------------
+// ordered_files
+// ---------------------------------------------------------------------------
+
+/// Return a deduplicated, order-preserving list of file paths from `items`.
+///
+/// Only the first occurrence of each path is kept (later duplicates are dropped).
+/// The output order mirrors the iteration order of `items`.
+#[must_use]
+pub fn ordered_files(items: &[SurfacedItem]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut result: Vec<String> = Vec::with_capacity(items.len());
+    for item in items {
+        if seen.insert(item.file.clone()) {
+            result.push(item.file.clone());
+        }
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
+// recall_at_k
+// ---------------------------------------------------------------------------
+
+/// Compute recall@k for `ordered` against the ground-truth set `gt`.
+///
+/// Returns `None` if `gt` is empty (avoid division-by-zero; caller should skip
+/// the data point rather than treating it as 0 or 1).
+///
+/// `k = usize::MAX` means "consider all items" (packet-size recall).
+#[must_use]
+pub fn recall_at_k(ordered: &[String], gt: &BTreeSet<String>, k: usize) -> Option<f32> {
+    if gt.is_empty() {
+        return None;
+    }
+    let top_k = if k >= ordered.len() {
+        ordered
+    } else {
+        &ordered[..k]
+    };
+    let hits = top_k.iter().filter(|f| gt.contains(*f)).count();
+    Some(hits as f32 / gt.len() as f32)
+}
+
+// ---------------------------------------------------------------------------
+// pass_rate
+// ---------------------------------------------------------------------------
+
+/// Fraction of tasks whose edit passed (i.e. `outcomes[i]` is `true`).
+///
+/// Returns `0.0` for an empty slice.
+#[must_use]
+pub fn pass_rate(outcomes: &[bool]) -> f32 {
+    if outcomes.is_empty() {
+        return 0.0;
+    }
+    let passed = outcomes.iter().filter(|&&p| p).count();
+    passed as f32 / outcomes.len() as f32
+}
+
+// ---------------------------------------------------------------------------
+// TokenStats + tokens_to_correct_edit
+// ---------------------------------------------------------------------------
+
+/// Aggregated token statistics split across passed and failed tasks.
+///
+/// A failed task is deliberately excluded from the "tokens to a correct edit"
+/// statistics — a miss is never cheap.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TokenStats {
+    /// Median token count among tasks whose edit passed.
+    ///
+    /// `None` when no tasks passed.
+    pub median_on_pass: Option<f32>,
+    /// Mean token count among tasks whose edit passed.
+    ///
+    /// `None` when no tasks passed.
+    pub mean_on_pass: Option<f32>,
+    /// Mean token count among tasks whose edit failed.
+    ///
+    /// `None` when no tasks failed.
+    pub tokens_on_failures_mean: Option<f32>,
+}
+
+/// Compute token statistics separated by pass/fail outcome.
+///
+/// `per_task` is a slice of `(token_count, passed)` pairs.
+/// Failures are never counted as cheap: they are reported separately in
+/// [`TokenStats::tokens_on_failures_mean`] and excluded from median/mean-on-pass.
+#[must_use]
+pub fn tokens_to_correct_edit(per_task: &[(u32, bool)]) -> TokenStats {
+    let mut passing_tokens: Vec<u32> = per_task
+        .iter()
+        .filter_map(|&(t, passed)| if passed { Some(t) } else { None })
+        .collect();
+    let failing_tokens: Vec<u32> = per_task
+        .iter()
+        .filter_map(|&(t, passed)| if !passed { Some(t) } else { None })
+        .collect();
+
+    // Median on pass.
+    let median_on_pass = if passing_tokens.is_empty() {
+        None
+    } else {
+        passing_tokens.sort_unstable();
+        let n = passing_tokens.len();
+        if n % 2 == 1 {
+            Some(passing_tokens[n / 2] as f32)
+        } else {
+            Some((passing_tokens[n / 2 - 1] as f32 + passing_tokens[n / 2] as f32) / 2.0)
+        }
+    };
+
+    // Mean on pass.
+    let mean_on_pass = if passing_tokens.is_empty() {
+        None
+    } else {
+        let sum: u64 = passing_tokens.iter().map(|&t| t as u64).sum();
+        Some(sum as f32 / passing_tokens.len() as f32)
+    };
+
+    // Mean on failures.
+    let tokens_on_failures_mean = if failing_tokens.is_empty() {
+        None
+    } else {
+        let sum: u64 = failing_tokens.iter().map(|&t| t as u64).sum();
+        Some(sum as f32 / failing_tokens.len() as f32)
+    };
+
+    TokenStats {
+        median_on_pass,
+        mean_on_pass,
+        tokens_on_failures_mean,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// connection_surfaced
+// ---------------------------------------------------------------------------
+
+/// Return `true` when the packet contains at least one item that demonstrates
+/// a genuine cross-file structural connection the baseline never read.
+///
+/// Specifically, the function returns `true` iff there exists a `PackedItem`
+/// in `packet.items` satisfying ALL of:
+///
+/// 1. `item.file` is in `gt_files` (the item is ground-truth relevant).
+/// 2. `item.file` is NOT in `baseline_read_files` (the baseline missed it).
+/// 3. `item.why` contains an [`EdgeStep`] whose `kind` is one of
+///    `Calls`, `TestsCovers`, or `ImplementsTrait`, AND whose `from` symbol's
+///    file (resolved via `file_of_symbol`) differs from `item.file`
+///    (a genuine cross-file edge, not a self-loop).
+///
+/// [`EdgeStep`]: codedb_context::packet::EdgeStep
+#[must_use]
+pub fn connection_surfaced(
+    packet: &ContextPacket,
+    file_of_symbol: &dyn Fn(&Hash) -> Option<String>,
+    gt_files: &BTreeSet<String>,
+    baseline_read_files: &BTreeSet<String>,
+) -> bool {
+    for item in &packet.items {
+        // Condition 1: item is in a gt file.
+        if !gt_files.contains(&item.file) {
+            continue;
+        }
+        // Condition 2: baseline did NOT read this file.
+        if baseline_read_files.contains(&item.file) {
+            continue;
+        }
+        // Condition 3: at least one cross-file structural edge in `why`.
+        let has_cross_file_edge = item.why.iter().any(|step| {
+            matches!(
+                step.kind,
+                EdgeKind::Calls | EdgeKind::TestsCovers | EdgeKind::ImplementsTrait
+            ) && file_of_symbol(&step.from).is_some_and(|from_file| from_file != item.file)
+        });
+        if has_cross_file_edge {
+            return true;
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// bootstrap_ci
+// ---------------------------------------------------------------------------
+
+/// Compute a 95% percentile bootstrap confidence interval by resampling with
+/// replacement using a deterministic seeded LCG.
+///
+/// # Determinism guarantee
+///
+/// Same `(samples, iters, seed)` always produces identical `(lo, hi)`.
+/// The LCG update rule is:
+/// ```text
+/// state = state.wrapping_mul(6364136223846793005)
+///              .wrapping_add(1442695040888963407)
+/// index = (state >> 33) % n
+/// ```
+///
+/// # Empty samples
+///
+/// Returns `(0.0, 0.0)` when `samples` is empty (documented contract).
+#[must_use]
+pub fn bootstrap_ci(samples: &[f32], iters: usize, seed: u64) -> (f32, f32) {
+    let n = samples.len();
+    if n == 0 {
+        return (0.0, 0.0);
+    }
+
+    let mut state = seed;
+    let mut means: Vec<f32> = Vec::with_capacity(iters);
+
+    for _ in 0..iters {
+        let mut sum = 0.0_f32;
+        for _ in 0..n {
+            // Advance LCG.
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let idx = ((state >> 33) as usize) % n;
+            sum += samples[idx];
+        }
+        means.push(sum / n as f32);
+    }
+
+    means.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+
+    // 2.5th and 97.5th percentiles.
+    let lo_idx = (0.025 * iters as f32) as usize;
+    let hi_idx = ((0.975 * iters as f32) as usize).min(iters.saturating_sub(1));
+    let lo = means[lo_idx];
+    let hi = means[hi_idx];
+    (lo, hi)
+}
+
+// ---------------------------------------------------------------------------
+// bucket
+// ---------------------------------------------------------------------------
+
+/// Classify a replay task into a [`SizeBucket`] by ground-truth file count.
+#[must_use]
+pub fn bucket(task: &ReplayTask) -> SizeBucket {
+    SizeBucket::of(task.gt_files.len())
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codedb_context::packet::{ContextPacket, EdgeStep, PackedItem, SliceMode};
+    use codedb_resolve::Confidence;
+    use codedb_store::Hash;
+
+    // -----------------------------------------------------------------------
+    // ordered_files
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn ordered_files_deduplicates_preserving_order() {
+        let items = vec![
+            SurfacedItem {
+                file: "a.rs".to_owned(),
+                byte_range: (0, 1),
+                est_tokens: 1,
+                content: "a".to_owned(),
+            },
+            SurfacedItem {
+                file: "b.rs".to_owned(),
+                byte_range: (0, 1),
+                est_tokens: 1,
+                content: "b".to_owned(),
+            },
+            SurfacedItem {
+                file: "a.rs".to_owned(),
+                byte_range: (1, 2),
+                est_tokens: 1,
+                content: "a".to_owned(),
+            },
+            SurfacedItem {
+                file: "c.rs".to_owned(),
+                byte_range: (0, 1),
+                est_tokens: 1,
+                content: "c".to_owned(),
+            },
+        ];
+        let files = ordered_files(&items);
+        assert_eq!(files, vec!["a.rs", "b.rs", "c.rs"]);
+    }
+
+    #[test]
+    fn ordered_files_empty() {
+        assert!(ordered_files(&[]).is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // recall_at_k
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn recall_at_k_basic() {
+        let ordered = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
+        let gt: BTreeSet<String> = ["a".to_owned(), "c".to_owned()].into_iter().collect();
+
+        // k=2: only "a" is in top-2 ("b" is not in gt); recall = 1/2 = 0.5.
+        let r2 = recall_at_k(&ordered, &gt, 2).expect("Some");
+        assert!((r2 - 0.5).abs() < 1e-6, "recall@2 should be 0.5, got {r2}");
+
+        // k=∞: both "a" and "c" hit; recall = 2/2 = 1.0.
+        let r_all = recall_at_k(&ordered, &gt, usize::MAX).expect("Some");
+        assert!(
+            (r_all - 1.0).abs() < 1e-6,
+            "recall@∞ should be 1.0, got {r_all}"
+        );
+    }
+
+    #[test]
+    fn recall_at_k_empty_gt_returns_none() {
+        let ordered = vec!["a".to_owned()];
+        let gt = BTreeSet::new();
+        assert!(recall_at_k(&ordered, &gt, 5).is_none());
+    }
+
+    #[test]
+    fn recall_at_k_no_hits() {
+        let ordered = vec!["x".to_owned(), "y".to_owned()];
+        let gt: BTreeSet<String> = ["a".to_owned()].into_iter().collect();
+        let r = recall_at_k(&ordered, &gt, 2).expect("Some");
+        assert!((r - 0.0).abs() < 1e-6, "no hits → 0.0, got {r}");
+    }
+
+    // -----------------------------------------------------------------------
+    // pass_rate
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn pass_rate_empty() {
+        assert!((pass_rate(&[]) - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pass_rate_all_pass() {
+        assert!((pass_rate(&[true, true, true]) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pass_rate_half() {
+        assert!((pass_rate(&[true, false]) - 0.5).abs() < 1e-6);
+    }
+
+    // -----------------------------------------------------------------------
+    // tokens_to_correct_edit
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn tokens_basic() {
+        // (100, pass), (50, fail), (200, pass) → median_on_pass=150, failures_mean=50.
+        let stats = tokens_to_correct_edit(&[(100, true), (50, false), (200, true)]);
+        let median = stats.median_on_pass.expect("median_on_pass should be Some");
+        assert!(
+            (median - 150.0).abs() < 1e-3,
+            "median_on_pass should be 150, got {median}"
+        );
+        let fail_mean = stats
+            .tokens_on_failures_mean
+            .expect("tokens_on_failures_mean should be Some");
+        assert!(
+            (fail_mean - 50.0).abs() < 1e-3,
+            "failures_mean should be 50, got {fail_mean}"
+        );
+    }
+
+    #[test]
+    fn tokens_no_passes() {
+        let stats = tokens_to_correct_edit(&[(100, false), (200, false)]);
+        assert!(
+            stats.median_on_pass.is_none(),
+            "no passes → median_on_pass should be None"
+        );
+        assert!(
+            stats.mean_on_pass.is_none(),
+            "no passes → mean_on_pass should be None"
+        );
+        let fail_mean = stats
+            .tokens_on_failures_mean
+            .expect("failures_mean should be Some");
+        assert!(
+            (fail_mean - 150.0).abs() < 1e-3,
+            "failures_mean = (100+200)/2"
+        );
+    }
+
+    #[test]
+    fn tokens_no_failures() {
+        let stats = tokens_to_correct_edit(&[(100, true), (300, true)]);
+        assert!(stats.median_on_pass.is_some());
+        assert!(
+            stats.tokens_on_failures_mean.is_none(),
+            "no failures → failures_mean should be None"
+        );
+    }
+
+    #[test]
+    fn tokens_odd_median() {
+        // Three passing tasks: [10, 30, 20] → sorted [10, 20, 30] → median=20.
+        let stats = tokens_to_correct_edit(&[(10, true), (30, true), (20, true)]);
+        let median = stats.median_on_pass.expect("Some");
+        assert!(
+            (median - 20.0).abs() < 1e-3,
+            "odd median should be 20, got {median}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // connection_surfaced
+    // -----------------------------------------------------------------------
+
+    fn make_minimal_packet(item_file: &str, why_steps: Vec<EdgeStep>) -> ContextPacket {
+        let sym = Hash::of(item_file.as_bytes());
+        ContextPacket {
+            task: "t".into(),
+            snapshot: "snap".into(),
+            git_commit: "abc".into(),
+            budget: 4096,
+            used_tokens: 10,
+            truncated: false,
+            dropped_count: 0,
+            seeds: vec![],
+            items: vec![PackedItem {
+                symbol: sym,
+                name_path: "crate::foo".into(),
+                file: item_file.to_owned(),
+                byte_range: (0, 10),
+                mode: SliceMode::FullBody,
+                score: 1.0,
+                why: why_steps,
+                est_tokens: 10,
+                text: None,
+            }],
+            flags: vec![],
+            advisory_seeds: vec![],
+        }
+    }
+
+    #[test]
+    fn connection_surfaced_true_cross_file_calls_edge() {
+        let gt: BTreeSet<String> = ["src/lib.rs".to_owned()].into_iter().collect();
+        let baseline: BTreeSet<String> = BTreeSet::new(); // baseline didn't read it
+
+        let caller_hash = Hash::of(b"caller_fn");
+        let packet = make_minimal_packet(
+            "src/lib.rs",
+            vec![EdgeStep {
+                from: caller_hash,
+                kind: EdgeKind::Calls,
+                confidence: Confidence::Exact,
+            }],
+        );
+
+        // file_of_symbol: the "from" symbol is in a DIFFERENT file.
+        let file_of = |h: &Hash| -> Option<String> {
+            if *h == caller_hash {
+                Some("src/other.rs".to_owned())
+            } else {
+                None
+            }
+        };
+
+        assert!(connection_surfaced(&packet, &file_of, &gt, &baseline));
+    }
+
+    #[test]
+    fn connection_surfaced_false_when_baseline_read_file() {
+        let gt: BTreeSet<String> = ["src/lib.rs".to_owned()].into_iter().collect();
+        let baseline: BTreeSet<String> = ["src/lib.rs".to_owned()].into_iter().collect(); // baseline DID read it
+
+        let caller_hash = Hash::of(b"caller_fn");
+        let packet = make_minimal_packet(
+            "src/lib.rs",
+            vec![EdgeStep {
+                from: caller_hash,
+                kind: EdgeKind::Calls,
+                confidence: Confidence::Exact,
+            }],
+        );
+
+        let file_of = |h: &Hash| -> Option<String> {
+            if *h == caller_hash {
+                Some("src/other.rs".to_owned())
+            } else {
+                None
+            }
+        };
+
+        assert!(!connection_surfaced(&packet, &file_of, &gt, &baseline));
+    }
+
+    #[test]
+    fn connection_surfaced_false_same_file_edge() {
+        let gt: BTreeSet<String> = ["src/lib.rs".to_owned()].into_iter().collect();
+        let baseline: BTreeSet<String> = BTreeSet::new();
+
+        let caller_hash = Hash::of(b"same_file_fn");
+        let packet = make_minimal_packet(
+            "src/lib.rs",
+            vec![EdgeStep {
+                from: caller_hash,
+                kind: EdgeKind::Calls,
+                confidence: Confidence::Exact,
+            }],
+        );
+
+        // Same file → no cross-file connection.
+        let file_of = |h: &Hash| -> Option<String> {
+            if *h == caller_hash {
+                Some("src/lib.rs".to_owned()) // same file as the item
+            } else {
+                None
+            }
+        };
+
+        assert!(!connection_surfaced(&packet, &file_of, &gt, &baseline));
+    }
+
+    #[test]
+    fn connection_surfaced_false_not_in_gt() {
+        // Item file is not in gt_files.
+        let gt: BTreeSet<String> = ["src/other.rs".to_owned()].into_iter().collect();
+        let baseline: BTreeSet<String> = BTreeSet::new();
+
+        let caller_hash = Hash::of(b"caller");
+        let packet = make_minimal_packet(
+            "src/lib.rs", // NOT in gt
+            vec![EdgeStep {
+                from: caller_hash,
+                kind: EdgeKind::Calls,
+                confidence: Confidence::Exact,
+            }],
+        );
+
+        let file_of = |_h: &Hash| -> Option<String> { Some("src/somewhere.rs".to_owned()) };
+
+        assert!(!connection_surfaced(&packet, &file_of, &gt, &baseline));
+    }
+
+    // -----------------------------------------------------------------------
+    // bootstrap_ci
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn bootstrap_ci_deterministic() {
+        let samples: Vec<f32> = vec![0.1, 0.3, 0.5, 0.7, 0.9];
+        let (lo1, hi1) = bootstrap_ci(&samples, 1000, 42);
+        let (lo2, hi2) = bootstrap_ci(&samples, 1000, 42);
+        assert_eq!(lo1, lo2, "bootstrap_ci must be deterministic");
+        assert_eq!(hi1, hi2, "bootstrap_ci must be deterministic");
+    }
+
+    #[test]
+    fn bootstrap_ci_lo_le_hi() {
+        let samples: Vec<f32> = vec![0.2, 0.4, 0.6, 0.8, 1.0];
+        let (lo, hi) = bootstrap_ci(&samples, 500, 7);
+        assert!(lo <= hi, "lo ({lo}) must be <= hi ({hi})");
+    }
+
+    #[test]
+    fn bootstrap_ci_empty_returns_zeros() {
+        let (lo, hi) = bootstrap_ci(&[], 100, 1);
+        assert_eq!((lo, hi), (0.0, 0.0));
+    }
+
+    #[test]
+    fn bootstrap_ci_different_seeds_may_differ() {
+        let samples: Vec<f32> = vec![0.0, 0.5, 1.0];
+        let (lo1, _) = bootstrap_ci(&samples, 200, 1);
+        let (lo2, _) = bootstrap_ci(&samples, 200, 9999);
+        // They CAN be equal by chance, but with a random-ish sample the seeds
+        // should produce different states. We just assert both complete without panic.
+        let _ = (lo1, lo2);
+    }
+
+    // -----------------------------------------------------------------------
+    // bucket
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn bucket_small() {
+        let task = crate::types::ReplayTask {
+            id: "t".into(),
+            parent: "p".into(),
+            task_text: "t".into(),
+            gt_files: ["a.rs".to_owned()].into_iter().collect(),
+            gt_symbols: BTreeSet::new(),
+            test_signal: crate::types::TestSignal::RepoDefault,
+            class: crate::types::TaskClass::Clear,
+            leakage_flag: false,
+        };
+        assert_eq!(bucket(&task), SizeBucket::Small);
+    }
+
+    #[test]
+    fn bucket_medium() {
+        let task = crate::types::ReplayTask {
+            id: "t".into(),
+            parent: "p".into(),
+            task_text: "t".into(),
+            gt_files: ["a.rs", "b.rs", "c.rs"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            gt_symbols: BTreeSet::new(),
+            test_signal: crate::types::TestSignal::RepoDefault,
+            class: crate::types::TaskClass::Clear,
+            leakage_flag: false,
+        };
+        assert_eq!(bucket(&task), SizeBucket::Medium);
+    }
+
+    #[test]
+    fn bucket_large() {
+        let task = crate::types::ReplayTask {
+            id: "t".into(),
+            parent: "p".into(),
+            task_text: "t".into(),
+            gt_files: ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs", "f.rs"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            gt_symbols: BTreeSet::new(),
+            test_signal: crate::types::TestSignal::RepoDefault,
+            class: crate::types::TaskClass::Clear,
+            leakage_flag: false,
+        };
+        assert_eq!(bucket(&task), SizeBucket::Large);
+    }
+}
