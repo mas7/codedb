@@ -206,6 +206,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "codedb-extract",
  "codedb-store",
  "tempfile",
 ]
@@ -219,6 +220,7 @@ dependencies = [
  "postcard",
  "serde",
  "tempfile",
+ "thiserror 1.0.69",
  "tree-sitter",
  "tree-sitter-rust",
 ]
