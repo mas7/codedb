@@ -2,9 +2,18 @@
 
 ## Purpose
 
-The overlay-view substrate for v2 freshness. Provides pure in-memory data structures for
-layering live code state across three priority tiers: Durable (committed), Worktree
-(on-disk edits), and Editor (in-memory buffer). No I/O, no async, no database access.
+This crate is the **v2 overlay/EffectiveView substrate**: it provides the layering
+machinery (`DurableSnapshot`, `WorktreeOverlay`, `EditorOverlay`), the concurrency
+guard (`ViewGuard`), freshness stamps (`ViewStamp`), and the result header
+(`ResultViewHeader`) that attach view provenance to query output.
+
+In concrete terms it provides pure in-memory data structures for layering live code
+state across three priority tiers: Durable (committed), Worktree (on-disk edits), and
+Editor (in-memory buffer). No I/O, no async, no database access.
+
+See [`LIMITATIONS.md`](LIMITATIONS.md) for what is intentionally deferred to later
+phases (Phase 02: fact↔FileVersion linkage; Phase 03: dominance/freshness math;
+Phase 04: stale-query/write-barrier; Phase 05: scoped-stamp budget enforcement).
 
 ## Public API contract
 
