@@ -96,16 +96,24 @@ impl ViewGuard {
     ///
     /// - If `fv.path` is not in the declared view → [`ViewMixError::OutOfView`].
     /// - If `fv.path` is in the view but `fv.content_hash` differs from the
-    ///   declared hash → [`ViewMixError::WrongVersion`].
+    ///   declared hash, OR `fv.state` differs from the declared state →
+    ///   [`ViewMixError::WrongVersion`].
     /// - Otherwise, records `(fv.path, fv.content_hash)` in `seen` and returns
-    ///   `Ok(())`.  Re-admitting the same `(path, hash)` pair is idempotent.
+    ///   `Ok(())`.  Re-admitting the same `(path, hash, state)` triple is
+    ///   idempotent.
+    ///
+    /// Comparing `state` closes the forged-`Present`-with-`TOMBSTONE_HASH` gap:
+    /// a tombstone entry cannot be admitted as a present version (or vice versa)
+    /// even when the content hash accidentally matches.
     pub fn admit(&mut self, fv: &FileVersion) -> Result<(), ViewMixError> {
         match self.declared.resolved.get(&fv.path) {
             None => Err(ViewMixError::OutOfView {
                 path: fv.path.clone(),
             }),
             Some(declared_version) => {
-                if declared_version.content_hash != fv.content_hash {
+                if declared_version.content_hash != fv.content_hash
+                    || declared_version.state != fv.state
+                {
                     Err(ViewMixError::WrongVersion {
                         path: fv.path.clone(),
                         expected: declared_version.content_hash,
@@ -135,7 +143,7 @@ mod tests {
     use super::*;
     use crate::{
         effective::resolve,
-        layer::{DurableSnapshot, EditorOverlay, WorktreeOverlay},
+        layer::{DurableSnapshot, EditorOverlay, OverlaySource, WorktreeOverlay},
         version::{FileState, LayerKind},
     };
     use proptest::prelude::*;
@@ -332,6 +340,54 @@ mod tests {
         // Just ensure the trait bound compiles and source() is None.
         let err: &dyn std::error::Error = &ViewMixError::OutOfView { path: path("z.rs") };
         assert!(err.source().is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // M3: guard compares state, not just content_hash
+    // -----------------------------------------------------------------------
+
+    /// A `Present` FileVersion whose `content_hash == TOMBSTONE_HASH` admitted
+    /// against a declared `Tombstone` entry must return `WrongVersion` — the
+    /// hash matches but the state does not.
+    #[test]
+    fn admit_present_with_tombstone_hash_against_declared_tombstone_errors() {
+        use crate::version::{FileState, TOMBSTONE_HASH};
+
+        // Build a view that has a tombstone for "a.rs".
+        // We need a worktree tombstone to appear in the resolved map.
+        let base = codedb_store::Hash::of(b"base");
+        let durable = DurableSnapshot::from_files(
+            base,
+            vec![(path("a.rs"), codedb_store::Hash::of(b"original"))],
+        );
+        let mut wt = WorktreeOverlay::default();
+        wt.put(path("a.rs"), None); // None → Tombstone
+        let view = resolve(&durable, &wt, &EditorOverlay::default());
+
+        // Verify the resolved entry really is a Tombstone.
+        let declared = view.resolved.get(&path("a.rs")).expect("a.rs must exist");
+        assert_eq!(
+            declared.state,
+            FileState::Tombstone,
+            "precondition: declared must be Tombstone"
+        );
+
+        let mut guard = ViewGuard::new(view);
+
+        // Craft a Present fv whose content_hash is TOMBSTONE_HASH — forged-present.
+        let forged_present = FileVersion {
+            path: path("a.rs"),
+            content_hash: *TOMBSTONE_HASH,
+            layer: LayerKind::Durable,
+            layer_seq: 0,
+            state: FileState::Present, // state does NOT match declared Tombstone
+        };
+
+        let err = guard.admit(&forged_present).unwrap_err();
+        assert!(
+            matches!(err, ViewMixError::WrongVersion { .. }),
+            "forged Present with TOMBSTONE_HASH admitted against declared Tombstone must be WrongVersion, got {err:?}"
+        );
     }
 
     // -----------------------------------------------------------------------

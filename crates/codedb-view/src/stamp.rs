@@ -26,13 +26,10 @@ impl ViewStamp {
     /// Stamp the full resolved map.
     ///
     /// Entries are hashed in path-sorted order (a `BTreeMap` is already sorted).
-    /// For each entry the canonical byte sequence appended to the buffer is:
-    ///
-    /// ```text
-    /// path_bytes  0x00  content_hash_bytes  state_byte  layer_byte  0x1E
-    /// ```
-    ///
-    /// where `0x00` is a NUL separator and `0x1E` is the ASCII record separator.
+    /// The encoding is length-prefixed: entry count (`u64` LE) followed by
+    /// per-entry `path_len` (`u64` LE), path bytes, 32-byte BLAKE3 hash,
+    /// `state` byte, and `layer` byte.  No separator bytes are used — the
+    /// length prefix makes the framing self-describing and collision-free.
     #[must_use]
     pub fn of(resolved: &BTreeMap<RepoPath, FileVersion>) -> ViewStamp {
         of(resolved)
@@ -84,15 +81,40 @@ pub fn for_scope(resolved: &BTreeMap<RepoPath, FileVersion>, paths: &[RepoPath])
 /// The iterator **must** yield entries in path-sorted order; the caller is
 /// responsible for that invariant (both `of` and `for_scope` ensure it by
 /// iterating a `BTreeMap`).
+///
+/// # Encoding (length-prefixed, unambiguous)
+///
+/// ```text
+/// entry_count  : u64 LE                  (8 bytes)
+/// for each entry (in sorted path order):
+///   path_len   : u64 LE                  (8 bytes)
+///   path_bytes : [u8; path_len]          (variable)
+///   hash_bytes : [u8; 32]               (fixed — BLAKE3)
+///   state      : u8                      (FileState discriminant)
+///   layer      : u8                      (LayerKind discriminant)
+/// ```
+///
+/// No separator bytes are used.  The length prefix for each path makes the
+/// framing self-describing: a `RepoPath` containing `0x00` or `0x1E` cannot
+/// forge a different map's record.
 fn canonical_bytes<'a>(entries: impl Iterator<Item = &'a FileVersion>) -> Vec<u8> {
-    let mut buf = Vec::new();
+    // Collect first so we can write the entry count up front.
+    let entries: Vec<&FileVersion> = entries.collect();
+    let count = entries.len() as u64;
+
+    // Pre-size: 8 (count) + per-entry: 8 (path_len) + path + 32 (hash) + 2 (state+layer)
+    let mut buf = Vec::with_capacity(8 + entries.len() * (8 + 32 + 2));
+
+    buf.extend_from_slice(&count.to_le_bytes());
+
     for v in entries {
-        buf.extend_from_slice(v.path.as_str().as_bytes()); // path bytes
-        buf.push(0x00); // NUL separator
-        buf.extend_from_slice(v.content_hash.as_bytes()); // 32 content bytes
+        let path_bytes = v.path.as_str().as_bytes();
+        let path_len = path_bytes.len() as u64;
+        buf.extend_from_slice(&path_len.to_le_bytes()); // length prefix (8 bytes)
+        buf.extend_from_slice(path_bytes); // path bytes (variable)
+        buf.extend_from_slice(v.content_hash.as_bytes()); // 32 content bytes (fixed)
         buf.push(v.state as u8); // FileState discriminant
         buf.push(v.layer as u8); // LayerKind discriminant
-        buf.push(0x1E); // ASCII record separator
     }
     buf
 }
@@ -106,6 +128,7 @@ mod tests {
     use super::*;
     use crate::layer::{DurableSnapshot, EditorOverlay, OverlaySource};
     use crate::version::{FileState, LayerKind, TOMBSTONE_HASH};
+    use proptest::prelude::*;
 
     fn path(s: &str) -> RepoPath {
         RepoPath::new(s)
@@ -345,6 +368,106 @@ mod tests {
         ]);
         let scope = vec![path("a.rs")];
         assert_eq!(ViewStamp::for_scope(&map, &scope), for_scope(&map, &scope));
+    }
+
+    // -----------------------------------------------------------------------
+    // C1: length-prefixed encoding — no separator forgery collision
+    // -----------------------------------------------------------------------
+
+    /// Reproduce the exact collision described in the opus review:
+    ///
+    /// Old encoding (separator-based):
+    ///   1-entry map  { path = "f\0<H1-bytes><state><layer>\x1eg", hash = H2 }
+    ///   2-entry map  { "f" → H1, "g" → H2 }
+    /// Both produce the same raw byte stream under the old scheme.
+    ///
+    /// With length-prefixed encoding the two maps must produce DIFFERENT stamps.
+    #[test]
+    fn collision_single_entry_forged_path_vs_two_entry_map() {
+        // H1 = Hash::of(b"content-f"), H2 = Hash::of(b"content-g")
+        let h1 = Hash::of(b"content-f");
+        let h2 = Hash::of(b"content-g");
+
+        // The forged path: "f" + NUL + H1-bytes (32) + state(0=Present) + layer(0=Durable) + RS
+        let mut forged_path_bytes: Vec<u8> = b"f".to_vec();
+        forged_path_bytes.push(0x00);
+        forged_path_bytes.extend_from_slice(h1.as_bytes());
+        forged_path_bytes.push(FileState::Present as u8);
+        forged_path_bytes.push(LayerKind::Durable as u8);
+        forged_path_bytes.push(0x1E);
+        forged_path_bytes.extend_from_slice(b"g");
+        let forged_path = String::from_utf8_lossy(&forged_path_bytes).to_string();
+
+        // 1-entry map: { forged_path → H2 }
+        let one_entry = map_from(vec![FileVersion {
+            path: RepoPath::raw(forged_path.clone()),
+            content_hash: h2,
+            layer: LayerKind::Durable,
+            layer_seq: 0,
+            state: FileState::Present,
+        }]);
+
+        // 2-entry map: { "f" → H1, "g" → H2 }
+        let two_entries = map_from(vec![
+            FileVersion {
+                path: path("f"),
+                content_hash: h1,
+                layer: LayerKind::Durable,
+                layer_seq: 0,
+                state: FileState::Present,
+            },
+            FileVersion {
+                path: path("g"),
+                content_hash: h2,
+                layer: LayerKind::Durable,
+                layer_seq: 0,
+                state: FileState::Present,
+            },
+        ]);
+
+        assert_ne!(
+            of(&one_entry),
+            of(&two_entries),
+            "length-prefixed encoding must prevent the separator-forgery collision"
+        );
+    }
+
+    proptest! {
+        /// Fuzz paths containing 0x00 and 0x1E bytes; distinct logical maps must
+        /// always yield distinct stamps.
+        #[test]
+        fn prop_paths_with_separator_bytes_do_not_collide(
+            // Two different path strings that may contain separator bytes.
+            path_a in "[a-z\x00\x1ef]{1,16}",
+            path_b in "[a-z\x00\x1ef]{1,16}",
+            tag_a in 0u8..=3u8,
+            tag_b in 0u8..=3u8,
+        ) {
+            // Only test the interesting case: two distinct single-entry maps.
+            // If paths are equal AND tags are equal the maps are logically identical —
+            // the stamps SHOULD match.  Otherwise they must differ.
+            let map_a = map_from(vec![FileVersion {
+                path: RepoPath::raw(path_a.clone()),
+                content_hash: Hash::of(&[tag_a]),
+                layer: LayerKind::Durable,
+                layer_seq: 0,
+                state: FileState::Present,
+            }]);
+            let map_b = map_from(vec![FileVersion {
+                path: RepoPath::raw(path_b.clone()),
+                content_hash: Hash::of(&[tag_b]),
+                layer: LayerKind::Durable,
+                layer_seq: 0,
+                state: FileState::Present,
+            }]);
+
+            let logically_equal = path_a == path_b && tag_a == tag_b;
+            if logically_equal {
+                prop_assert_eq!(of(&map_a), of(&map_b), "identical maps must stamp equally");
+            } else {
+                prop_assert_ne!(of(&map_a), of(&map_b), "distinct maps must stamp differently");
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
