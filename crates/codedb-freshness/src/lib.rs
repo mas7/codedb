@@ -20,14 +20,10 @@ pub mod lattice;
 pub mod lineage;
 pub mod vector;
 
-/// Stub: classifies a stored [`vector::VersionVector`] as Fresh / Stale /
-/// Conflicted / Unknown against the current head vector.
-///
-/// Full implementation deferred to Phase 4.
-pub mod classify {}
+/// Classifies a stored [`vector::VersionVector`] against the current view
+/// into one of six freshness states.
+pub mod classify;
 
-/// Stub: constructs the "current head" [`vector::VersionVector`] from a live
-/// overlay delta and store state.
-///
-/// Full implementation deferred to Phase 4.
-pub mod view_vector {}
+/// Constructs the [`vector::VersionVector`] for a derived fact and the
+/// [`classify::ViewVector`] for a live [`codedb_view::effective::EffectiveView`].
+pub mod view_vector;
