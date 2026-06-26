@@ -7,8 +7,8 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 pub mod delta;
-pub mod shadow;
-pub mod view_facts;
 pub mod extract;
 pub mod incident;
 pub mod materialize;
+pub mod shadow;
+pub mod view_facts;

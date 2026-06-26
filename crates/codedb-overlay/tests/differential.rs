@@ -110,9 +110,6 @@ fn build_indexes_from_files_smoke_has_symbols() {
     );
 
     // At least one symbol must be named "connect".
-    let has_connect = ix
-        .symbols
-        .values()
-        .any(|s| s.name == "connect");
+    let has_connect = ix.symbols.values().any(|s| s.name == "connect");
     assert!(has_connect, "symbol index must contain 'connect'");
 }
