@@ -32,6 +32,7 @@ use codedb_view::{
 
 use crate::{
     delta::{BufferInput, OverlayDelta, OverlayFact},
+    incident::resolve_incident,
     shadow::ShadowFact,
     view_facts::file_owned,
 };
@@ -234,12 +235,19 @@ pub fn extract_into_overlay(
     // `old_owned.intra_edges` is intentionally not processed here.
 
     // ------------------------------------------------------------------
-    // Assemble and return the delta.
+    // Assemble the delta (before the resolution pass).
     // ------------------------------------------------------------------
-    OverlayDelta {
+    let mut delta = OverlayDelta {
         new_facts: new_owned_facts,
         shadows,
         file_version: new_fv,
         non_incremental: false,
-    }
+    };
+
+    // ------------------------------------------------------------------
+    // Task 4: resolve cross-file incident edges.
+    // ------------------------------------------------------------------
+    resolve_incident(&path, &mut delta, ix);
+
+    delta
 }

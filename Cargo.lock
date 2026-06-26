@@ -239,6 +239,7 @@ dependencies = [
  "codedb-query",
  "codedb-resolve",
  "codedb-store",
+ "codedb-view",
  "serde",
  "serde_json",
  "tempfile",
@@ -259,12 +260,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "codedb-overlay"
+version = "0.1.0"
+dependencies = [
+ "codedb-extract",
+ "codedb-query",
+ "codedb-resolve",
+ "codedb-store",
+ "codedb-view",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "codedb-query"
 version = "0.1.0"
 dependencies = [
  "codedb-extract",
  "codedb-resolve",
  "codedb-store",
+ "codedb-view",
  "serde",
  "serde_json",
  "tempfile",
@@ -293,6 +309,17 @@ dependencies = [
  "serde",
  "tempfile",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "codedb-view"
+version = "0.1.0"
+dependencies = [
+ "codedb-store",
+ "proptest",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
