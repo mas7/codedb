@@ -144,6 +144,7 @@ fn finalize<T>(
         total_before_limit,
         confidence_floor,
         elapsed_micros: started.elapsed().as_micros() as u64,
+        view_header: None,
     }
 }
 
@@ -194,6 +195,7 @@ pub fn symbol_at(ix: &Indexes, file: &str, byte: u32) -> QueryResult<SymbolHit> 
         total_before_limit: items.len() as u32,
         confidence_floor: None,
         elapsed_micros: started.elapsed().as_micros() as u64,
+        view_header: None,
     };
 
     QueryResult { items, meta }
@@ -416,6 +418,7 @@ pub fn imports(ix: &Indexes, file: &str, opts: &QueryOpts) -> QueryResult<Import
                 total_before_limit: 0,
                 confidence_floor: None,
                 elapsed_micros: started.elapsed().as_micros() as u64,
+                view_header: None,
             };
             return QueryResult {
                 items: Vec::new(),

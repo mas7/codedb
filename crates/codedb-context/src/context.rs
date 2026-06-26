@@ -139,6 +139,7 @@ pub fn context_for_task(
         items: packed.items,
         flags,
         advisory_seeds: vec![],
+        view_header: None,
     })
 }
 
