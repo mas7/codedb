@@ -26,9 +26,18 @@ use codedb_memory::{
     change_graph::{build_change_graph, persist_change_graph},
     cochange::CoChangeBackend,
     diff::parse_unified_diff,
+    edges::Target,
+    freshness_bridge::reason_still_applies,
     mechanical::compute_mechanical,
+    queries::{
+        changed_by::changed_by,
+        co_changed_with::co_changed_with,
+        lineage::lineage,
+        untraced::{trace_rate, untraced_changes, Scope as MemScope},
+    },
     record::{barrier_gate, ingest_observed_change, record_change_rich},
     store_log::read_change_log,
+    view::load_memory_view,
 };
 use codedb_query::{
     index::Indexes,
@@ -187,6 +196,72 @@ enum Cmd {
         #[arg(long)]
         now: i64,
     },
+
+    // -----------------------------------------------------------------------
+    // Phase-03 query commands (require a persisted change_graph.bin)
+    // -----------------------------------------------------------------------
+    /// Print the supersession chain for a symbol (newest→oldest, with reason freshness).
+    ///
+    /// Lineage is symbol-scoped in v3.  File-level lineage is deferred; see
+    /// `codedb-memory/LIMITATIONS.md`.
+    Lineage {
+        /// The store directory (must have a persisted change_graph.bin).
+        store: PathBuf,
+        /// Symbol hash hex.
+        #[arg(long)]
+        symbol: String,
+    },
+
+    /// Print all changes that touched a symbol or file (newest first).
+    ChangedBy {
+        /// The store directory (must have a persisted change_graph.bin).
+        store: PathBuf,
+        /// Symbol hash hex (mutually exclusive with --file).
+        #[arg(long, group = "target")]
+        symbol: Option<String>,
+        /// File hash hex (mutually exclusive with --symbol).
+        #[arg(long, group = "target")]
+        file: Option<String>,
+    },
+
+    /// Print co-change neighbors of a file, top-k decayed (advisory, Probable).
+    CoChanged {
+        /// The store directory (must have a persisted change_graph.bin).
+        store: PathBuf,
+        /// File hash hex.
+        #[arg(long)]
+        file: String,
+        /// Maximum number of neighbors to return.
+        #[arg(short, long, default_value_t = 10)]
+        k: usize,
+        /// Unix timestamp (seconds) for decay evaluation.
+        #[arg(long)]
+        now: i64,
+    },
+
+    /// Print observed changes without a recorded reason (untraced coverage).
+    Untraced {
+        /// The store directory (must have a persisted change_graph.bin).
+        store: PathBuf,
+        /// Limit to a specific file hash hex.
+        #[arg(long, group = "scope")]
+        file: Option<String>,
+        /// Limit to a specific symbol hash hex.
+        #[arg(long, group = "scope")]
+        symbol: Option<String>,
+        /// Print the trace rate summary.
+        #[arg(long)]
+        rate: bool,
+    },
+
+    /// Print whether the reason on a change is still current.
+    ReasonApplies {
+        /// The store directory (must have a persisted change_graph.bin).
+        store: PathBuf,
+        /// Change id hex (64-char BLAKE3).
+        #[arg(long)]
+        change: String,
+    },
 }
 
 /// Phase 07 gate sub-commands.
@@ -317,6 +392,25 @@ fn gen_steps(n: usize, seed: u64) -> Vec<SimStep> {
         });
     }
     steps
+}
+
+/// Resolve a `--symbol <hex>` or `--file <hex>` CLI argument pair into a [`Target`].
+///
+/// Exactly one of the two must be `Some`; the other must be `None`.  Returns an
+/// error if neither or both are provided (clap enforces this via an arg group,
+/// but we handle it defensively here too).
+fn parse_target(symbol: Option<&str>, file: Option<&str>) -> anyhow::Result<Target> {
+    match (symbol, file) {
+        (Some(s), None) => {
+            let h = Hash::from_hex(s).with_context(|| format!("invalid --symbol hex: {s}"))?;
+            Ok(Target::Symbol(h))
+        }
+        (None, Some(f)) => {
+            let h = Hash::from_hex(f).with_context(|| format!("invalid --file hex: {f}"))?;
+            Ok(Target::File(h))
+        }
+        _ => anyhow::bail!("exactly one of --symbol or --file must be provided"),
+    }
 }
 
 fn main() -> anyhow::Result<()> {
@@ -893,6 +987,89 @@ fn main() -> anyhow::Result<()> {
                 println!("  {} {} weight={:.4} support={}", a, b, w, s);
             }
         }
+        // -----------------------------------------------------------------------
+        // Phase-03 query commands
+        // -----------------------------------------------------------------------
+        Cmd::Lineage { store, symbol } => {
+            let os = ObjectStore::open(&store)?;
+            let view = load_memory_view(&os, &store)
+                .with_context(|| format!("load_memory_view from {}", store.display()))?;
+            let symbol_hash = Hash::from_hex(&symbol)
+                .with_context(|| format!("invalid --symbol hex: {symbol}"))?;
+            let result = lineage(&view, symbol_hash);
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+
+        Cmd::ChangedBy {
+            store,
+            symbol,
+            file,
+        } => {
+            let os = ObjectStore::open(&store)?;
+            let view = load_memory_view(&os, &store)
+                .with_context(|| format!("load_memory_view from {}", store.display()))?;
+            let target = parse_target(symbol.as_deref(), file.as_deref())?;
+            let result = changed_by(&view, &target);
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+
+        Cmd::CoChanged {
+            store,
+            file,
+            k,
+            now,
+        } => {
+            let os = ObjectStore::open(&store)?;
+            let view = load_memory_view(&os, &store)
+                .with_context(|| format!("load_memory_view from {}", store.display()))?;
+            let file_hash =
+                Hash::from_hex(&file).with_context(|| format!("invalid --file hex: {file}"))?;
+            let result = co_changed_with(&view, file_hash, k, now);
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+
+        Cmd::Untraced {
+            store,
+            file,
+            symbol,
+            rate,
+        } => {
+            let os = ObjectStore::open(&store)?;
+            let view = load_memory_view(&os, &store)
+                .with_context(|| format!("load_memory_view from {}", store.display()))?;
+            let scope = match (file.as_deref(), symbol.as_deref()) {
+                (Some(f), None) => {
+                    let h =
+                        Hash::from_hex(f).with_context(|| format!("invalid --file hex: {f}"))?;
+                    MemScope::File(h)
+                }
+                (None, Some(s)) => {
+                    let h =
+                        Hash::from_hex(s).with_context(|| format!("invalid --symbol hex: {s}"))?;
+                    MemScope::Symbol(h)
+                }
+                _ => MemScope::All,
+            };
+            let result = untraced_changes(&view, &scope);
+            println!("{}", serde_json::to_string_pretty(&result)?);
+            if rate {
+                println!("trace_rate: {:.4}", trace_rate(&view));
+            }
+        }
+
+        Cmd::ReasonApplies { store, change } => {
+            let os = ObjectStore::open(&store)?;
+            let view = load_memory_view(&os, &store)
+                .with_context(|| format!("load_memory_view from {}", store.display()))?;
+            let change_id = Hash::from_hex(&change)
+                .with_context(|| format!("invalid --change hex: {change}"))?;
+            let fact = view
+                .fact(&change_id)
+                .ok_or_else(|| anyhow::anyhow!("change {} not found in store", change))?;
+            let freshness = reason_still_applies(&view, fact);
+            println!("{freshness}");
+        }
+
         Cmd::Context {
             store,
             task,

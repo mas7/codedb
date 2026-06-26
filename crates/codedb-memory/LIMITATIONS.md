@@ -88,6 +88,28 @@ and loaded at runtime.
 
 ---
 
+## v3 lineage is symbol-scoped; file-level lineage is deferred
+
+**What:** `lineage` in v3 is symbol-scoped — the API takes a symbol `Hash`
+directly (not a `Target` enum).  File-level lineage and rename-identity
+following are not supported.  `codedb lineage --file <hex>` is not a valid
+command.
+
+**Why deferred:** Symbol ids in v3 are content-derived (BLAKE3 of the
+symbol's structure).  A file rename changes the symbol's `name_path` and
+therefore its id, so pre-rename history cannot be joined to post-rename
+history without a persistent symbol↔file-path graph (a v1 artifact not
+carried forward into v3's lightweight change-log model).
+
+**Impact:** Clients that need file-level history must union `changed_by`
+over all content-addressed hashes that a given path appeared under across
+snapshots.
+
+**Resolution:** Deferred.  Requires the v1 symbol↔file graph to be
+materialized as a v3 index.
+
+---
+
 ## `parent_bytes` in the CLI `IngestCommits` sub-command uses `git show`
 
 **What:** For each commit, parent file content is fetched via
