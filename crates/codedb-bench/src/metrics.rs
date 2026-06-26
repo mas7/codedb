@@ -458,6 +458,7 @@ mod tests {
             }],
             flags: vec![],
             advisory_seeds: vec![],
+            view_header: None,
         }
     }
 

@@ -8,6 +8,7 @@ license.workspace = true
 codedb-store = { path = "../codedb-store" }
 codedb-extract = { path = "../codedb-extract" }
 codedb-resolve = { path = "../codedb-resolve" }
+codedb-view = { path = "../codedb-view" }
 serde.workspace = true
 serde_json.workspace = true
 

@@ -2,7 +2,8 @@
 
 use codedb_resolve::{Confidence, EdgeKind};
 use codedb_store::Hash;
-use serde::Serialize;
+use codedb_view::header::ResultViewHeader;
+use serde::{Deserialize, Serialize};
 
 /// An incoming request from the editor / caller describing the task and constraints.
 ///
@@ -22,7 +23,7 @@ pub struct TaskRequest {
 }
 
 /// How much of a symbol's source body to include in a [`PackedItem`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SliceMode {
     /// Include the entire function / impl body.
     FullBody,
@@ -33,7 +34,7 @@ pub enum SliceMode {
 }
 
 /// How a seed was discovered.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SeedSource {
     /// Named by the caller in [`TaskRequest::explicit_symbols`].
     Explicit,
@@ -44,7 +45,7 @@ pub enum SeedSource {
 }
 
 /// Traces one symbol back to its seed origin, with a strength score.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SeedTrace {
     /// Content-addressed identity of the symbol.
     pub symbol: Hash,
@@ -57,7 +58,7 @@ pub struct SeedTrace {
 }
 
 /// One hop in the edge-graph path from a seed to a packed item.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EdgeStep {
     /// The symbol at the start of this edge.
     pub from: Hash,
@@ -68,7 +69,7 @@ pub struct EdgeStep {
 }
 
 /// A single symbol selected for inclusion in the context packet.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PackedItem {
     /// Content-addressed identity of the symbol.
     pub symbol: Hash,
@@ -102,7 +103,7 @@ pub struct PackedItem {
 }
 
 /// A diagnostic flag attached to the packet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum FlagKind {
     /// A macro-generated region could not be expanded structurally.
     MacroOpaque,
@@ -115,7 +116,7 @@ pub enum FlagKind {
 }
 
 /// One diagnostic flag attached to a [`ContextPacket`].
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ContextFlag {
     /// The kind of flag.
     pub kind: FlagKind,
@@ -126,7 +127,7 @@ pub struct ContextFlag {
 }
 
 /// The fully assembled context packet returned to the caller.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ContextPacket {
     /// The original task text from [`TaskRequest::text`].
     pub task: String,
@@ -150,6 +151,25 @@ pub struct ContextPacket {
     pub flags: Vec<ContextFlag>,
     /// RESERVED for v4 flowerRAG advisory seeds; always empty in v1.
     pub advisory_seeds: Vec<serde_json::Value>,
+    /// Optional view-header: snapshot provenance + per-file layer info.
+    ///
+    /// `None` (the default) produces no `view_header` key in JSON output,
+    /// preserving backward compatibility with existing consumers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_header: Option<ResultViewHeader>,
+}
+
+impl ContextPacket {
+    /// Attach an optional [`ResultViewHeader`] to this packet.
+    ///
+    /// `None` is a no-op (the field stays `None`).  Existing callers that
+    /// never call this method produce byte-identical JSON to the pre-header
+    /// output because `view_header` is absent from the JSON.
+    #[must_use]
+    pub fn with_view_header(mut self, header: Option<ResultViewHeader>) -> Self {
+        self.view_header = header;
+        self
+    }
 }
 
 #[cfg(test)]
@@ -157,11 +177,9 @@ mod tests {
     use super::*;
     use codedb_store::Hash;
 
-    /// Construct a minimal [`ContextPacket`] and verify its JSON shape.
-    #[test]
-    fn context_packet_serializes_required_fields() {
+    fn minimal_packet() -> ContextPacket {
         let sym = Hash::of(b"my_function");
-        let packet = ContextPacket {
+        ContextPacket {
             task: "refactor the parser".into(),
             snapshot: "abcd1234".into(),
             git_commit: "deadbeef".into(),
@@ -192,8 +210,14 @@ mod tests {
             }],
             flags: vec![],
             advisory_seeds: vec![],
-        };
+            view_header: None,
+        }
+    }
 
+    /// Construct a minimal [`ContextPacket`] and verify its JSON shape.
+    #[test]
+    fn context_packet_serializes_required_fields() {
+        let packet = minimal_packet();
         let json = serde_json::to_string(&packet).expect("ContextPacket must be serializable");
 
         // Required top-level keys must be present.
@@ -215,5 +239,87 @@ mod tests {
         assert!(json.contains("refactor the parser"));
         assert!(json.contains("Explicit"));
         assert!(json.contains("FullBody"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Task 5 differential tests
+    // -----------------------------------------------------------------------
+
+    fn make_durable_view(files: Vec<(&str, &[u8])>) -> codedb_view::effective::EffectiveView {
+        use codedb_view::{
+            effective::resolve,
+            layer::{DurableSnapshot, EditorOverlay, WorktreeOverlay},
+            version::RepoPath,
+        };
+        let base = codedb_store::Hash::of(b"base");
+        let durable = DurableSnapshot::from_files(
+            base,
+            files
+                .into_iter()
+                .map(|(p, b)| (RepoPath::new(p), codedb_store::Hash::of(b)))
+                .collect::<Vec<_>>(),
+        );
+        resolve(
+            &durable,
+            &WorktreeOverlay::default(),
+            &EditorOverlay::default(),
+        )
+    }
+
+    #[test]
+    fn context_packet_with_no_view_header_has_no_view_header_key_in_json() {
+        // Backward-compat: view_header=None → key absent.
+        let packet = minimal_packet();
+        let json = serde_json::to_string(&packet).expect("serialize");
+        assert!(
+            !json.contains("view_header"),
+            "view_header=None must produce no 'view_header' key in JSON; got: {json}"
+        );
+    }
+
+    #[test]
+    fn context_packet_with_some_view_header_gains_view_header_key_in_json() {
+        use codedb_view::{header::header_for, version::RepoPath};
+        let view = make_durable_view(vec![("a.rs", b"alpha")]);
+        let header = header_for(&view, &[RepoPath::new("a.rs")]);
+        let packet = minimal_packet().with_view_header(Some(header));
+        let json = serde_json::to_string(&packet).expect("serialize");
+        assert!(
+            json.contains("view_header"),
+            "view_header=Some(..) must produce 'view_header' key in JSON; got: {json}"
+        );
+    }
+
+    #[test]
+    fn with_view_header_none_does_not_change_json_vs_baseline() {
+        let baseline = minimal_packet();
+        let built = minimal_packet().with_view_header(None);
+        let json_baseline = serde_json::to_string(&baseline).expect("serialize");
+        let json_built = serde_json::to_string(&built).expect("serialize");
+        assert_eq!(
+            json_baseline, json_built,
+            "with_view_header(None) must be byte-identical to baseline"
+        );
+    }
+
+    #[test]
+    fn with_view_header_some_inputs_are_durable_for_durable_only_view() {
+        use codedb_view::{
+            header::header_for,
+            version::{LayerKind, RepoPath},
+        };
+        let view = make_durable_view(vec![("a.rs", b"a"), ("b.rs", b"b")]);
+        let touched = [RepoPath::new("a.rs"), RepoPath::new("b.rs")];
+        let header = header_for(&view, &touched);
+
+        assert_eq!(header.layers_in_play, vec![LayerKind::Durable]);
+
+        let packet = minimal_packet().with_view_header(Some(header.clone()));
+        assert_eq!(packet.view_header.as_ref(), Some(&header));
+        let json = serde_json::to_string(&packet).expect("serialize");
+        assert!(
+            json.contains("\"Durable\""),
+            "JSON must contain Durable layer"
+        );
     }
 }
