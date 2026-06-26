@@ -8,6 +8,7 @@ members = [
     "crates/codedb-context",
     "crates/codedb",
     "crates/codedb-bench",
+    "crates/codedb-view",
 ]
 
 [workspace.package]
