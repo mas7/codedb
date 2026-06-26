@@ -209,6 +209,7 @@ dependencies = [
  "codedb-bench",
  "codedb-context",
  "codedb-extract",
+ "codedb-freshsim",
  "codedb-query",
  "codedb-resolve",
  "codedb-store",
@@ -280,6 +281,25 @@ name = "codedb-freshness"
 version = "0.1.0"
 dependencies = [
  "codedb-extract",
+ "codedb-overlay",
+ "codedb-query",
+ "codedb-resolve",
+ "codedb-store",
+ "codedb-view",
+ "proptest",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "codedb-freshsim"
+version = "0.1.0"
+dependencies = [
+ "codedb-barrier",
+ "codedb-context",
+ "codedb-extract",
+ "codedb-freshness",
  "codedb-overlay",
  "codedb-query",
  "codedb-resolve",

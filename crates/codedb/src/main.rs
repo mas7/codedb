@@ -10,6 +10,11 @@ use codedb_bench::{
 };
 use codedb_context::context::context_for_task;
 use codedb_context::packet::TaskRequest;
+use codedb_freshsim::{
+    gate::{evaluate_gate, render_report, GateConfig as FreshsimGateConfig},
+    metrics::aggregate,
+    sim::{Edit, SimKnobs, SimStep},
+};
 use codedb_query::{
     index::Indexes,
     query::{callees, callers, imports, references, symbol_at, tests_for},
@@ -109,6 +114,18 @@ enum Cmd {
         #[command(subcommand)]
         gate_cmd: GateCmd,
     },
+    /// Run the v2 freshness simulator and evaluate the mechanical gate.
+    Freshsim {
+        /// Number of synthetic edit steps to generate.
+        #[arg(long, default_value_t = 200)]
+        steps: usize,
+        /// Warm p95 latency budget in milliseconds.
+        #[arg(long, default_value_t = 25.0)]
+        budget_ms: f64,
+        /// Write the Markdown gate report to this path (stdout if omitted).
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
+    },
 }
 
 /// Phase 07 gate sub-commands.
@@ -200,6 +217,45 @@ impl From<ConfidenceArg> for Confidence {
             ConfidenceArg::Unknown => Confidence::Unknown,
         }
     }
+}
+
+/// Generate a deterministic synthetic edit stream using a simple LCG.
+///
+/// Step pattern (by index mod 5):
+/// - 0, 1 → edit a packet-input file (src/a.rs, src/b.rs, or src/c.rs)
+/// - 2, 3 → edit a non-input file (src/lib.rs)
+/// - 4    → no-edit control (edit = None)
+fn gen_steps(n: usize, seed: u64) -> Vec<SimStep> {
+    let input_files = ["src/a.rs", "src/b.rs", "src/c.rs"];
+    let mut steps = Vec::with_capacity(n);
+    let mut rng = seed;
+    for i in 0..n {
+        // LCG with Knuth constants.
+        rng = rng
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+
+        let kind = i % 5;
+        let packet_file = input_files[((rng >> 33) as usize) % input_files.len()];
+
+        let edit = match kind {
+            0 | 1 => Some(Edit {
+                path: packet_file.to_owned(),
+                new_content: Some(format!("pub fn alpha_v{i}() -> u32 {{ {i} }}\n")),
+            }),
+            2 | 3 => Some(Edit {
+                path: "src/lib.rs".to_owned(),
+                new_content: Some(format!("pub mod a;\npub mod b;\npub mod c;\n// v{i}\n")),
+            }),
+            _ => None,
+        };
+
+        steps.push(SimStep {
+            packet_input_paths: vec![packet_file.to_owned()],
+            edit,
+        });
+    }
+    steps
 }
 
 fn main() -> anyhow::Result<()> {
@@ -414,6 +470,57 @@ fn main() -> anyhow::Result<()> {
                 }
             }
         },
+        Cmd::Freshsim {
+            steps,
+            budget_ms,
+            out,
+        } => {
+            let initial_files = vec![
+                (
+                    "src/lib.rs".to_owned(),
+                    "pub mod a;\npub mod b;\npub mod c;\n".to_owned(),
+                ),
+                (
+                    "src/a.rs".to_owned(),
+                    "pub fn alpha() -> u32 { 1 }\n".to_owned(),
+                ),
+                (
+                    "src/b.rs".to_owned(),
+                    "pub fn beta() -> u32 { 2 }\n".to_owned(),
+                ),
+                (
+                    "src/c.rs".to_owned(),
+                    "pub fn gamma() -> u32 { 3 }\n".to_owned(),
+                ),
+            ];
+
+            let sim_steps = gen_steps(steps, 42);
+            let knobs = SimKnobs {
+                seed: 42,
+                ..SimKnobs::default()
+            };
+            let events = codedb_freshsim::sim::run_sim(&initial_files, &sim_steps, &knobs);
+            let metrics = aggregate(&events);
+            let cfg = FreshsimGateConfig {
+                p95_budget_ms: budget_ms,
+            };
+            let (verdict, reasons) = evaluate_gate(&metrics, &cfg);
+            let report = render_report(&metrics, &verdict, &reasons);
+
+            match &out {
+                Some(path) => {
+                    std::fs::write(path, &report)
+                        .with_context(|| format!("write report to {}", path.display()))?;
+                    eprintln!("report written to {}", path.display());
+                }
+                None => print!("{report}"),
+            }
+
+            // Exit non-zero on gate failure so CI can catch it.
+            if verdict != codedb_freshsim::gate::GateVerdict::Continue {
+                std::process::exit(1);
+            }
+        }
         Cmd::Context {
             store,
             task,
