@@ -260,6 +260,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "codedb-freshness"
+version = "0.1.0"
+dependencies = [
+ "codedb-extract",
+ "codedb-overlay",
+ "codedb-query",
+ "codedb-resolve",
+ "codedb-store",
+ "codedb-view",
+ "proptest",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "codedb-overlay"
 version = "0.1.0"
 dependencies = [
