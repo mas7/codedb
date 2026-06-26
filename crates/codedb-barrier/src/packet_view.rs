@@ -73,6 +73,15 @@ pub fn packet_input_vectors(
 ///
 /// Returns `Content(hash)` when found; otherwise returns a synthetic coord
 /// derived from the path bytes, which will classify as `Unknown` (fail-closed).
+///
+/// # Safety argument for the synthetic-coord fallback
+///
+/// An item whose file is absent from the header can never classify `Current`:
+/// its synthetic `Content(Hash::of(path))` coord is in neither the view vector
+/// nor the lineage, so the freshness classifier yields `Unknown`, which the
+/// barrier maps to `Block(UnknownFreshness)`.  This is why a partially-
+/// vectorizable packet (e.g. a packet built over files that were later removed
+/// from the repository) still fails closed and never leaks `Allow`.
 fn content_coord_for_path(file_str: &str, path_to_hash: &HashMap<String, Hash>) -> VersionCoord {
     match path_to_hash.get(file_str) {
         Some(&h) => VersionCoord::Content(h),

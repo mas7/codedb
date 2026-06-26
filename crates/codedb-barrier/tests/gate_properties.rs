@@ -222,9 +222,19 @@ proptest! {
             tc,
         );
 
-        prop_assert!(
-            matches!(decision, WriteDecision::Block(_)),
-            "editing a packet-input file must always yield Block, got Allow"
+        let block = match decision {
+            WriteDecision::Block(b) => b,
+            WriteDecision::Allow { .. } => {
+                return Err(proptest::test_runner::TestCaseError::fail(
+                    "editing a packet-input file must always yield Block, got Allow",
+                ));
+            }
+        };
+        prop_assert_ne!(
+            block.code,
+            BlockCode::UnknownFreshness,
+            "block must be for the right reason (Stale/ViewMoved), not UnknownFreshness — \
+             which would mask a lineage-threading regression behind the fail-closed fallback"
         );
     }
 
