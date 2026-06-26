@@ -217,6 +217,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "codedb-barrier"
+version = "0.1.0"
+dependencies = [
+ "codedb-context",
+ "codedb-freshness",
+ "codedb-overlay",
+ "codedb-resolve",
+ "codedb-store",
+ "codedb-view",
+ "proptest",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "codedb-bench"
 version = "0.1.0"
 dependencies = [
