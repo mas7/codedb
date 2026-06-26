@@ -154,15 +154,18 @@ pub fn resolve_incident(
     // ------------------------------------------------------------------
     // Step 5b: append genuinely new edges to delta.new_facts.
     // ------------------------------------------------------------------
+    // An edge whose id was NOT in old_edge_ids is genuinely new.  An edge whose
+    // id WAS in old_edge_ids is represented by a SupersededBy shadow and does
+    // not need to be re-added.
+    //
+    // Membership against the growing `new_facts` vec is done through a HashSet
+    // seeded with the ids already present, then updated on each insert.  This
+    // keeps the pass O(n) — a prior `new_facts.iter().any(..)` per edge made it
+    // O(n²) over the full re-resolved edge set (the dominant per-edit cost).
+    let mut present_ids: HashSet<Hash> = delta.new_facts.iter().map(|f| f.id()).collect();
     for edge in &new_edges {
-        // An edge whose id was NOT in old_edge_ids is genuinely new.
-        // An edge whose id WAS in old_edge_ids is represented by a
-        // SupersededBy shadow and does not need to be re-added.
-        if !old_edge_ids.contains(&edge.id) {
-            let already_present = delta.new_facts.iter().any(|f| f.id() == edge.id);
-            if !already_present {
-                delta.new_facts.push(OverlayFact::Edge(edge.clone()));
-            }
+        if !old_edge_ids.contains(&edge.id) && present_ids.insert(edge.id) {
+            delta.new_facts.push(OverlayFact::Edge(edge.clone()));
         }
     }
 

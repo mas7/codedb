@@ -218,6 +218,13 @@ pub fn cross_file_incident(ix: &Indexes, path: &RepoPath) -> Incident {
         }
     };
 
+    // Precompute a ref-id → file map once (O(refs)).  The `hash_file` closure
+    // below is invoked per incident endpoint, so a linear `ix.refs.iter().find`
+    // there made `cross_file_incident` O(edges × refs) — quadratic on hub files
+    // with many incident edges.
+    let ref_file: std::collections::HashMap<Hash, Hash> =
+        ix.refs.iter().map(|r| (r.id, r.file)).collect();
+
     // Determine which file a hash belongs to.
     // A hash can be a file id, a symbol id, or a ref-occurrence id.
     let hash_file = |h: Hash| -> Option<Hash> {
@@ -227,8 +234,8 @@ pub fn cross_file_incident(ix: &Indexes, path: &RepoPath) -> Incident {
         if let Some(sym) = ix.symbols.get(&h) {
             return Some(sym.file);
         }
-        // Linear scan over refs — only reached for RefOccurrence endpoints.
-        ix.refs.iter().find(|r| r.id == h).map(|r| r.file)
+        // RefOccurrence endpoints: O(1) lookup in the precomputed map.
+        ref_file.get(&h).copied()
     };
 
     let mut edge_ids: std::collections::HashSet<Hash> = std::collections::HashSet::new();
