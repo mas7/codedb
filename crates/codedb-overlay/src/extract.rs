@@ -21,8 +21,12 @@
 //!
 //! [`ShadowFact`]: crate::shadow::ShadowFact
 
-use codedb_extract::walk::walk_file;
+use codedb_extract::{
+    facts::{RefKind, SymbolKind},
+    walk::walk_file,
+};
 use codedb_query::index::Indexes;
+use codedb_resolve::Endpoint;
 use codedb_store::Hash;
 use codedb_view::{
     effective::EffectiveView,
@@ -235,13 +239,60 @@ pub fn extract_into_overlay(
     // `old_owned.intra_edges` is intentionally not processed here.
 
     // ------------------------------------------------------------------
+    // Step 6: detect macro-related items — fail-closed.
+    //
+    // A file that contains a `macro_rules!` definition or a macro invocation
+    // (`RefKind::MacroInvoke`) may generate items invisible to the byte
+    // extractor.  We conservatively set `non_incremental = true` whenever:
+    //
+    // (a) A newly-extracted symbol has `SymbolKind::MacroRules`, OR
+    // (b) A newly-extracted ref has `RefKind::MacroInvoke`, OR
+    // (c) The resolved incident facts contain an `Endpoint::Opaque` endpoint
+    //     for any of the file's refs in the existing index (meaning the old
+    //     snapshot already couldn't fully see the macro expansion).
+    //
+    // This is intentionally conservative (false-positives are safe
+    // over-flagging; false-negatives are unsound).
+    // ------------------------------------------------------------------
+    let non_incremental = match &input {
+        BufferInput::Tombstone => false,
+        BufferInput::Bytes(_) => {
+            // (a) MacroRules definition present in new extraction.
+            let has_macro_def = new_owned_facts
+                .iter()
+                .any(|f| matches!(f, OverlayFact::Symbol(s) if s.kind == SymbolKind::MacroRules));
+
+            // (b) Macro invocation in new extraction.
+            let has_macro_invoke = new_owned_facts
+                .iter()
+                .any(|f| matches!(f, OverlayFact::Ref(r) if r.kind == RefKind::MacroInvoke));
+
+            // (c) Opaque endpoint for any ref already in the index for this file.
+            let file_id_opt = ix.path_to_file.get(path.as_str()).copied();
+            let has_opaque_ref = file_id_opt.is_some_and(|file_id| {
+                ix.refs.iter().filter(|r| r.file == file_id).any(|r| {
+                    // Check if this ref already resolved to an Opaque endpoint
+                    // in edges_out (meaning the resolver couldn't see through
+                    // the macro expansion in the old snapshot).
+                    ix.edges_out.values().flatten().any(|er| {
+                        matches!(&er.other, Endpoint::Opaque)
+                            && ix.refs.iter().any(|ref_fact| ref_fact.id == r.id)
+                    })
+                })
+            });
+
+            has_macro_def || has_macro_invoke || has_opaque_ref
+        }
+    };
+
+    // ------------------------------------------------------------------
     // Assemble the delta (before the resolution pass).
     // ------------------------------------------------------------------
     let mut delta = OverlayDelta {
         new_facts: new_owned_facts,
         shadows,
         file_version: new_fv,
-        non_incremental: false,
+        non_incremental,
     };
 
     // ------------------------------------------------------------------
