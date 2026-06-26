@@ -1,0 +1,22 @@
+[package]
+name = "codedb-freshness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+codedb-view = { path = "../codedb-view" }
+codedb-overlay = { path = "../codedb-overlay" }
+codedb-store = { path = "../codedb-store" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+codedb-extract = { path = "../codedb-extract" }
+codedb-resolve = { path = "../codedb-resolve" }
+codedb-query = { path = "../codedb-query" }
+
+[lints]
+workspace = true
