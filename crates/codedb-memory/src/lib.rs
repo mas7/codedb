@@ -1,0 +1,21 @@
+//! `codedb-memory` — the single disciplined write path for all provenance in CodeDB v3.
+//!
+//! This crate implements `record_change`: the engine computes the mechanical fields
+//! (files, hunks, symbols touched) from the diff ⋈ the v1 graph; the agent supplies
+//! only the REASON (intent + constraints), grounded by verification.
+//!
+//! # Key types
+//!
+//! - [`change_fact::ChangeFact`] — the immutable, content-addressed provenance record.
+//! - [`record::record_change_rich`] — agent-narrated write path (through the v2 barrier).
+//! - [`record::ingest_observed_change`] — git-replay write path (no narration required).
+//! - [`store_log::append_change`] — idempotent, atomic append to the change log.
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
+pub mod change_fact;
+pub mod diff;
+pub mod mechanical;
+pub mod reason_guard;
+pub mod record;
+pub mod store_log;

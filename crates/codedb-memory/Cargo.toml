@@ -1,0 +1,29 @@
+[package]
+name = "codedb-memory"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CodeDB v3 write path: content-addressed change-facts through the v2 barrier."
+
+[dependencies]
+codedb-store = { path = "../codedb-store" }
+codedb-extract = { path = "../codedb-extract" }
+codedb-query = { path = "../codedb-query" }
+codedb-resolve = { path = "../codedb-resolve" }
+codedb-view = { path = "../codedb-view" }
+codedb-freshness = { path = "../codedb-freshness" }
+codedb-barrier = { path = "../codedb-barrier" }
+codedb-context = { path = "../codedb-context" }
+serde = { workspace = true }
+postcard = { workspace = true }
+serde_json = { workspace = true }
+thiserror = "1"
+
+[dev-dependencies]
+tempfile = { workspace = true }
+proptest = { workspace = true }
+codedb-overlay = { path = "../codedb-overlay" }
+
+[lints]
+workspace = true

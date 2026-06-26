@@ -3,26 +3,46 @@
 #![forbid(unsafe_code)]
 use anyhow::Context;
 use clap::{Parser, Subcommand, ValueEnum};
+use codedb_barrier::barrier::{WriteDecision, WriteIntent};
+use codedb_barrier::stale::StaleScope;
 use codedb_bench::{
     edit_stage::MockEditor,
     gate::{assert_preregistration_immutable, assert_split_honored, evaluate, GateConfig, Outcome},
     run::{repo_head_sha, run_benchmark, RunConfig},
+    snapshot::build_parent_snapshot,
 };
 use codedb_context::context::context_for_task;
-use codedb_context::packet::TaskRequest;
+use codedb_context::packet::{
+    ContextPacket, EdgeStep, PackedItem, SeedSource, SeedTrace, SliceMode, TaskRequest,
+};
+use codedb_freshness::{lineage::Lineage, vector::VersionCoord};
 use codedb_freshsim::{
     gate::{evaluate_gate, render_report, GateConfig as FreshsimGateConfig},
     metrics::aggregate,
     sim::{Edit, SimKnobs, SimStep},
+};
+use codedb_memory::{
+    change_fact::{Constraint, Reason, SuiteStatus, Verification},
+    diff::parse_unified_diff,
+    mechanical::compute_mechanical,
+    record::{barrier_gate, ingest_observed_change, record_change_rich},
+    store_log::read_change_log,
 };
 use codedb_query::{
     index::Indexes,
     query::{callees, callers, imports, references, symbol_at, tests_for},
     result::{QueryOpts, Scope, SymbolRef},
 };
-use codedb_resolve::{resolve_snapshot, Confidence, ResolveOpts};
-use codedb_store::{gc, read_current, Manifest, ObjectStore, Snapshot};
+use codedb_resolve::{resolve_snapshot, Confidence, EdgeKind, ResolveOpts};
+use codedb_store::{gc, read_current, Hash, Manifest, ObjectStore, Snapshot};
+use codedb_view::{
+    effective::resolve as view_resolve,
+    header::header_for,
+    layer::{DurableSnapshot, EditorOverlay, WorktreeOverlay},
+    version::RepoPath,
+};
 use std::path::PathBuf;
+use std::process::Command as SysCommand;
 use std::time::Duration;
 
 #[derive(Parser)]
@@ -125,6 +145,37 @@ enum Cmd {
         /// Write the Markdown gate report to this path (stdout if omitted).
         #[arg(long)]
         out: Option<std::path::PathBuf>,
+    },
+    /// Record a change with agent narration (v3 write path through the v2 barrier).
+    RecordChange {
+        /// The store directory (must have a current Phase-03 snapshot).
+        store: PathBuf,
+        /// Path to the unified-diff file to record.
+        #[arg(long)]
+        diff: PathBuf,
+        /// Human-readable description of why the change was made.
+        #[arg(long)]
+        intent: String,
+        /// Zero or more convention constraints (repeatable: --constraint "no unwrap").
+        #[arg(long = "constraint")]
+        constraints: Vec<String>,
+        /// Agent identifier string.
+        #[arg(long)]
+        agent: String,
+        /// Session identifier string.
+        #[arg(long)]
+        session: String,
+    },
+    /// Ingest all commits in a git rev-range as observed change-facts (no barrier, no narration).
+    IngestCommits {
+        /// The store directory for the change log and blobs.
+        store: PathBuf,
+        /// The git repository to replay.
+        #[arg(long)]
+        repo: PathBuf,
+        /// Git rev range to replay (e.g. `HEAD~5..HEAD`).
+        #[arg(long)]
+        rev_range: String,
     },
 }
 
@@ -520,6 +571,281 @@ fn main() -> anyhow::Result<()> {
             if verdict != codedb_freshsim::gate::GateVerdict::Continue {
                 std::process::exit(1);
             }
+        }
+        Cmd::RecordChange {
+            store,
+            diff,
+            intent,
+            constraints,
+            agent,
+            session,
+        } => {
+            let diff_text = std::fs::read_to_string(&diff)
+                .with_context(|| format!("read diff file {}", diff.display()))?;
+
+            let os = ObjectStore::open(&store)
+                .with_context(|| format!("open store {}", store.display()))?;
+            let root = read_current(&store)
+                .with_context(|| format!("read current snapshot in {}", store.display()))?;
+            let parent_ix = Indexes::build(&os, root).with_context(|| "build indexes")?;
+
+            // Build the mechanical description (parent bytes from the object store).
+            let diff_parsed = parse_unified_diff(&diff_text);
+            let pb = |path: &str| -> Option<Vec<u8>> {
+                parent_ix
+                    .path_to_file
+                    .get(path)
+                    .and_then(|&fid| os.get(fid).ok())
+            };
+            let mech = compute_mechanical(&diff_parsed, &parent_ix, &pb, &diff_text);
+
+            // Build minimal EffectiveView from the current snapshot.
+            let file_list: Vec<(RepoPath, Hash)> = parent_ix
+                .files
+                .values()
+                .map(|ff| (RepoPath::new(&ff.path), ff.id))
+                .collect();
+            let durable = DurableSnapshot::from_files(root, file_list);
+            let current_view = view_resolve(
+                &durable,
+                &WorktreeOverlay::default(),
+                &EditorOverlay::default(),
+            );
+
+            // Build a minimal ContextPacket for the barrier covering the diff's files.
+            let touched_paths: Vec<RepoPath> =
+                mech.files.iter().map(|f| RepoPath::new(&f.path)).collect();
+            let header = header_for(&current_view, &touched_paths);
+
+            let sym = touched_paths
+                .first()
+                .map(|p| Hash::of(p.as_str().as_bytes()))
+                .unwrap_or_else(|| Hash::of(b"empty"));
+
+            let packet = ContextPacket {
+                task: "record-change".into(),
+                snapshot: root.to_string(),
+                git_commit: parent_ix.git_commit.clone(),
+                budget: 65536,
+                used_tokens: 0,
+                truncated: false,
+                dropped_count: 0,
+                seeds: touched_paths
+                    .iter()
+                    .map(|p| SeedTrace {
+                        symbol: Hash::of(p.as_str().as_bytes()),
+                        name_path: p.as_str().to_string(),
+                        source: SeedSource::Explicit,
+                        strength: 1.0,
+                    })
+                    .collect(),
+                items: touched_paths
+                    .iter()
+                    .map(|p| PackedItem {
+                        symbol: Hash::of(p.as_str().as_bytes()),
+                        name_path: p.as_str().to_string(),
+                        file: p.as_str().to_string(),
+                        byte_range: (0, 1),
+                        mode: SliceMode::FullBody,
+                        score: 1.0,
+                        why: vec![EdgeStep {
+                            from: sym,
+                            kind: EdgeKind::Defines,
+                            confidence: Confidence::Exact,
+                        }],
+                        est_tokens: 10,
+                        text: None,
+                    })
+                    .collect(),
+                flags: vec![],
+                advisory_seeds: vec![],
+                view_header: Some(header),
+            };
+
+            // Minimal lineage: just the tool chain.
+            let tool_coord = VersionCoord::Tool {
+                semver: env!("CARGO_PKG_VERSION").into(),
+                commit: "cli".into(),
+            };
+            let mut lin = Lineage::empty();
+            lin.add_tool_chain(std::slice::from_ref(&tool_coord));
+
+            // Build reason from CLI args.
+            let reason = Reason {
+                intent: intent.clone(),
+                constraints: constraints
+                    .iter()
+                    .map(|s| Constraint::Convention {
+                        statement: s.clone(),
+                    })
+                    .collect(),
+                verification: Verification {
+                    tests_passed: vec![],
+                    suite_status: SuiteStatus::NotRun,
+                },
+            };
+
+            let write_intent = WriteIntent {
+                reason: intent.clone(),
+                target_scope: StaleScope::Subgraph(mech.files.iter().map(|f| f.file).collect()),
+            };
+
+            // Check barrier first; fail-closed.
+            match barrier_gate(
+                &packet,
+                &write_intent,
+                &current_view,
+                &mut lin,
+                tool_coord.clone(),
+                tool_coord.clone(),
+            ) {
+                WriteDecision::Block(b) => {
+                    anyhow::bail!("write blocked by freshness barrier: {:?}", b.code);
+                }
+                WriteDecision::Allow { .. } => {}
+            }
+
+            let fact = record_change_rich(
+                &packet,
+                write_intent,
+                reason,
+                mech,
+                vec![],
+                None,
+                0,
+                root,
+                &current_view,
+                &mut lin,
+                tool_coord.clone(),
+                tool_coord,
+                &os,
+                &store,
+                agent,
+                session,
+            )
+            .with_context(|| "record_change_rich failed")?;
+
+            println!("change_id: {}", fact.change_id);
+            println!("downgraded: {}", fact.reason.is_none());
+            println!("seq:        {}", fact.seq);
+        }
+        Cmd::IngestCommits {
+            store,
+            repo,
+            rev_range,
+        } => {
+            let os = ObjectStore::open(&store)
+                .with_context(|| format!("open store {}", store.display()))?;
+
+            // List commits in chronological order.
+            let rev_list_out = SysCommand::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["rev-list", "--reverse", &rev_range])
+                .output()
+                .with_context(|| "git rev-list")?;
+            anyhow::ensure!(rev_list_out.status.success(), "git rev-list failed");
+
+            let shas: Vec<String> = String::from_utf8_lossy(&rev_list_out.stdout)
+                .lines()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+
+            anyhow::ensure!(!shas.is_empty(), "no commits found in range '{rev_range}'");
+
+            let mut parents: Vec<codedb_memory::change_fact::ChangeId> = vec![];
+            let mut ingested = 0usize;
+            let mut skipped = 0usize;
+
+            for (i, sha) in shas.iter().enumerate() {
+                // Detect initial commit (no parent).
+                let parent_sha_out = SysCommand::new("git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(["rev-parse", "--verify", &format!("{sha}^")])
+                    .output()
+                    .with_context(|| "git rev-parse")?;
+
+                if !parent_sha_out.status.success() {
+                    // Initial commit: skip.
+                    skipped += 1;
+                    eprintln!("[{i}] {sha:.12} (initial, skipped)");
+                    continue;
+                }
+
+                let parent_sha = String::from_utf8_lossy(&parent_sha_out.stdout)
+                    .trim()
+                    .to_owned();
+
+                // Get at.
+                let at_out = SysCommand::new("git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(["show", "-s", "--format=%ct", sha])
+                    .output()
+                    .with_context(|| "git show")?;
+                let at: i64 = String::from_utf8_lossy(&at_out.stdout)
+                    .lines()
+                    .next()
+                    .and_then(|s| s.trim().parse().ok())
+                    .unwrap_or(0);
+
+                // Get diff.
+                let diff_out = SysCommand::new("git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(["diff", "--unified=0", &parent_sha, sha])
+                    .output()
+                    .with_context(|| "git diff")?;
+                let diff_text = String::from_utf8_lossy(&diff_out.stdout).into_owned();
+
+                // Build parent snapshot (extract + resolve + indexes).
+                let parent_snap = build_parent_snapshot(&repo, &parent_sha)
+                    .with_context(|| format!("build_parent_snapshot for {parent_sha:.12}"))?;
+                let input_version = parent_snap.root;
+
+                // parent_bytes: git show <parent_sha>:<path>.
+                let pb = |path: &str| -> Option<Vec<u8>> {
+                    let spec = format!("{parent_sha}:{path}");
+                    SysCommand::new("git")
+                        .arg("-C")
+                        .arg(&repo)
+                        .args(["show", &spec])
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| o.stdout)
+                };
+
+                let diff_parsed = parse_unified_diff(&diff_text);
+                let mech = compute_mechanical(&diff_parsed, &parent_snap.ix, &pb, &diff_text);
+
+                let fact = ingest_observed_change(
+                    mech,
+                    parents.clone(),
+                    Some(sha.clone()),
+                    at,
+                    input_version,
+                    &os,
+                    &store,
+                )
+                .with_context(|| format!("ingest_observed_change for {sha:.12}"))?;
+
+                parents = vec![fact.change_id];
+                ingested += 1;
+                eprintln!(
+                    "[{i}] {sha:.12} → {} (seq={})",
+                    &fact.change_id.to_string()[..12],
+                    fact.seq
+                );
+            }
+
+            let log = read_change_log(&store).with_context(|| "read_change_log")?;
+            println!(
+                "ingested: {ingested}  skipped: {skipped}  total_log: {}",
+                log.len()
+            );
         }
         Cmd::Context {
             store,

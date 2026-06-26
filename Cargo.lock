@@ -206,13 +206,17 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "codedb-barrier",
  "codedb-bench",
  "codedb-context",
  "codedb-extract",
+ "codedb-freshness",
  "codedb-freshsim",
+ "codedb-memory",
  "codedb-query",
  "codedb-resolve",
  "codedb-store",
+ "codedb-view",
  "serde_json",
  "tempfile",
 ]
@@ -309,6 +313,27 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "codedb-memory"
+version = "0.1.0"
+dependencies = [
+ "codedb-barrier",
+ "codedb-context",
+ "codedb-extract",
+ "codedb-freshness",
+ "codedb-overlay",
+ "codedb-query",
+ "codedb-resolve",
+ "codedb-store",
+ "codedb-view",
+ "postcard",
+ "proptest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
 ]
 
 [[package]]

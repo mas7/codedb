@@ -16,6 +16,8 @@ pub enum FactKind {
     Edge = 5,
     /// An unresolved reference occurrence (Phase 02).
     RefOccurrence = 6,
+    /// A change fact: immutable provenance for one commit/edit (v3 why-memory).
+    Change = 7,
 }
 
 impl FactKind {
@@ -29,6 +31,7 @@ impl FactKind {
             4 => Some(Self::Import),
             5 => Some(Self::Edge),
             6 => Some(Self::RefOccurrence),
+            7 => Some(Self::Change),
             _ => None,
         }
     }
@@ -56,10 +59,13 @@ mod tests {
             FactKind::Import,
             FactKind::Edge,
             FactKind::RefOccurrence,
+            FactKind::Change,
         ] {
             let n = k as u8;
             assert_eq!(FactKind::from_u8(n), Some(k));
         }
+        assert_eq!(FactKind::from_u8(7), Some(FactKind::Change));
+        assert_eq!(FactKind::Change as u8, 7);
         assert_eq!(FactKind::from_u8(0), None);
         assert_eq!(FactKind::from_u8(99), None);
     }

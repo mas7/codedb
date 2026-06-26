@@ -16,6 +16,10 @@ codedb-query = { path = "../codedb-query" }
 codedb-context = { path = "../codedb-context" }
 codedb-bench = { path = "../codedb-bench" }
 codedb-freshsim = { path = "../codedb-freshsim" }
+codedb-memory = { path = "../codedb-memory" }
+codedb-view = { path = "../codedb-view" }
+codedb-freshness = { path = "../codedb-freshness" }
+codedb-barrier = { path = "../codedb-barrier" }
 clap.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
