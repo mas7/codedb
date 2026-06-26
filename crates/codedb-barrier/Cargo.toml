@@ -1,0 +1,22 @@
+[package]
+name = "codedb-barrier"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+codedb-freshness = { path = "../codedb-freshness" }
+codedb-view = { path = "../codedb-view" }
+codedb-context = { path = "../codedb-context" }
+codedb-overlay = { path = "../codedb-overlay" }
+codedb-resolve = { path = "../codedb-resolve" }
+codedb-store = { path = "../codedb-store" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+proptest = "1"
+tempfile.workspace = true
+
+[lints]
+workspace = true

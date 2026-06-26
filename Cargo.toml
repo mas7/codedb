@@ -11,6 +11,7 @@ members = [
     "crates/codedb-view",
     "crates/codedb-overlay",
     "crates/codedb-freshness",
+    "crates/codedb-barrier",
 ]
 
 [workspace.package]
