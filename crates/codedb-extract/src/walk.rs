@@ -111,34 +111,66 @@ fn mk_range(file_loc: Hash, node: tree_sitter::Node<'_>, line_index: &LineIndex)
 
 /// Derive the base module path segments from a file path.
 ///
-/// Mapping rules:
-/// - `src/lib.rs`  or `src/main.rs` → `["crate"]`
-/// - `src/foo.rs`                   → `["crate", "foo"]`
-/// - `src/foo/mod.rs`               → `["crate", "foo"]`
-/// - `src/foo/bar.rs`               → `["crate", "foo", "bar"]`
+/// The module path is always relative to the nearest `src/` directory ancestor,
+/// so that multi-crate workspace layouts produce correct `crate::`-prefixed paths
+/// without leaking directory segments from the workspace root.
 ///
-/// For paths that do not start with `src/`, fall back to using just the stem
-/// sequence after stripping a leading `lib`/`main` stem.
+/// Mapping rules:
+/// - `src/lib.rs`              → `["crate"]`       (single-crate root)
+/// - `src/main.rs`             → `["crate"]`
+/// - `src/foo.rs`              → `["crate", "foo"]`
+/// - `src/foo/mod.rs`          → `["crate", "foo"]`
+/// - `src/foo/bar.rs`          → `["crate", "foo", "bar"]`
+/// - `crates/ignore/src/walk.rs` → `["crate", "walk"]`  (workspace layout)
+/// - `crates/foo/src/lib.rs`   → `["crate"]`
+/// - `crates/foo/src/a/b.rs`   → `["crate", "a", "b"]`
+///
+/// **Fallback** — files not under any `src/` segment (e.g. `build.rs`,
+/// `tests/x.rs`): emits `["crate", "<stem>"]`, never directory segments.
+///
+/// **Known limitation**: module paths are crate-root-relative with a `crate::`
+/// prefix only. Symbols sharing the same module path in *different* workspace
+/// crates are indistinguishable by `name_path` alone (their content-hash `id`s
+/// remain unique; cross-crate exact resolution may degrade to Probable).
+/// Qualifying paths with a crate name is left as a future improvement.
 fn module_path_for(path: &str) -> Vec<String> {
-    // Normalise separators.
+    // Normalise separators and strip leading `./`.
     let norm = path.replace('\\', "/");
     let norm = norm.trim_start_matches("./");
 
-    // Strip leading `src/` if present.
-    let after_src = if let Some(rest) = norm.strip_prefix("src/") {
+    // Find the LAST occurrence of `/src/` in the path. Everything after it is
+    // the crate-relative portion. This correctly handles both single-crate
+    // (`src/net.rs`) and multi-crate workspace layouts
+    // (`crates/ignore/src/walk.rs`).
+    let after_src: &str = if let Some(idx) = norm.rfind("/src/") {
+        // idx points to the `/` before `src`; skip past `/src/`.
+        &norm[idx + "/src/".len()..]
+    } else if let Some(rest) = norm.strip_prefix("src/") {
+        // Leading `src/` with no directory prefix.
         rest
     } else {
-        norm
+        // No `src/` segment at all (e.g. `build.rs`, `tests/x.rs`).
+        // Fallback: use only the file stem, no directory components.
+        let stem = norm
+            .rsplit('/')
+            .next()
+            .unwrap_or(norm)
+            .strip_suffix(".rs")
+            .unwrap_or(norm.rsplit('/').next().unwrap_or(norm));
+        let mut result = vec!["crate".to_owned()];
+        if !stem.is_empty() && !matches!(stem, "lib" | "main" | "mod") {
+            result.push(stem.to_owned());
+        }
+        return result;
     };
 
     // Strip `.rs` extension.
     let stem = after_src.strip_suffix(".rs").unwrap_or(after_src);
 
-    // Determine segments.
+    // Split on `/` to get module segments.
     let mut parts: Vec<&str> = stem.split('/').collect();
 
-    // `lib`, `main`, or `mod` as the final component → drop it (these are
-    // the crate root or a mod.rs file whose module is named by the directory).
+    // `lib`, `main`, or `mod` as the final component → drop it.
     if matches!(
         parts.last().copied(),
         Some("lib") | Some("main") | Some("mod")
@@ -377,9 +409,11 @@ fn collect_doc(node: tree_sitter::Node<'_>, src: &[u8]) -> Option<String> {
 /// the item up to (not including) the body block. If there is no body, returns
 /// the whole item text.
 ///
-/// For all other items: the full item text (minus the body's inner content is
-/// acceptable but complex; we return the whole item text for simplicity, which
-/// is correct and documented).
+/// For block-bodied containers (`impl_item`, `trait_item`, `mod_item`): the
+/// header text up to (and excluding) the first `{`. This prevents enormous
+/// impl blocks from being indexed as a multi-thousand-token "signature".
+///
+/// For all other items: the full item text.
 fn extract_signature(node: tree_sitter::Node<'_>, src: &[u8]) -> String {
     // For function items, return the text up to (but not including) the body block.
     if matches!(node.kind(), "function_item" | "function_signature_item") {
@@ -388,7 +422,19 @@ fn extract_signature(node: tree_sitter::Node<'_>, src: &[u8]) -> String {
             let sig_bytes = &src[node.start_byte()..sig_end];
             return String::from_utf8_lossy(sig_bytes).trim_end().to_owned();
         }
+        return node_text(node, src);
     }
+
+    // For block-bodied containers, emit only the header: text up to the first `{`.
+    // This keeps signatures compact even for large impl blocks (~18 KB bodies).
+    if matches!(node.kind(), "impl_item" | "trait_item" | "mod_item") {
+        let full = node_text(node, src);
+        if let Some(brace_pos) = full.find('{') {
+            return full[..brace_pos].trim_end().to_owned();
+        }
+        return full;
+    }
+
     // Default: return full item text.
     node_text(node, src)
 }
@@ -1056,6 +1102,203 @@ mod tests {
         assert_eq!(
             module_path_for("src/foo/bar.rs"),
             vec!["crate", "foo", "bar"]
+        );
+    }
+
+    // --- Fix 1: multi-crate workspace paths use `src/`-relative module paths ---
+
+    #[test]
+    fn module_path_workspace_walk_rs() {
+        // `crates/ignore/src/walk.rs` must yield `crate::walk`, NOT `crate::crates::ignore::src::walk`
+        assert_eq!(
+            module_path_for("crates/ignore/src/walk.rs"),
+            vec!["crate", "walk"]
+        );
+    }
+
+    #[test]
+    fn module_path_workspace_lib_rs() {
+        // `crates/ignore/src/lib.rs` → crate root
+        assert_eq!(module_path_for("crates/ignore/src/lib.rs"), vec!["crate"]);
+    }
+
+    #[test]
+    fn module_path_workspace_nested() {
+        // `crates/foo/src/a/b.rs` → `crate::a::b`
+        assert_eq!(
+            module_path_for("crates/foo/src/a/b.rs"),
+            vec!["crate", "a", "b"]
+        );
+    }
+
+    #[test]
+    fn module_path_single_crate_unchanged() {
+        // `src/net.rs` → `crate::net` (unchanged for single-crate repos)
+        assert_eq!(module_path_for("src/net.rs"), vec!["crate", "net"]);
+    }
+
+    #[test]
+    fn module_path_fallback_build_rs() {
+        // Files not under any `src/` use stem-only fallback; no dir segments emitted.
+        let result = module_path_for("build.rs");
+        assert_eq!(result, vec!["crate", "build"]);
+    }
+
+    #[test]
+    fn module_path_fallback_tests_file() {
+        // `tests/x.rs` — not under `src/`; fallback = `crate::x` (stem only, no `tests` dir)
+        let result = module_path_for("tests/x.rs");
+        assert_eq!(result, vec!["crate", "x"]);
+    }
+
+    // --- Fix 1: walk_file emits correct name_path for workspace layout ---
+
+    #[test]
+    fn walk_file_workspace_layout_name_paths() {
+        // Simulates `crates/ignore/src/walk.rs` with a struct and impl.
+        let src = b"pub struct WalkBuilder;\n\
+                     impl WalkBuilder { pub fn build(&self) {} }\n";
+        let out = walk_file("crates/ignore/src/walk.rs", src);
+        let paths: Vec<&str> = out.symbols.iter().map(|s| s.name_path.as_str()).collect();
+        // struct: `crate::walk::WalkBuilder`
+        assert!(
+            paths.contains(&"crate::walk::WalkBuilder"),
+            "expected crate::walk::WalkBuilder in {paths:?}"
+        );
+        // impl: also `crate::walk::WalkBuilder`
+        // method: `crate::walk::WalkBuilder::build`
+        assert!(
+            paths.contains(&"crate::walk::WalkBuilder::build"),
+            "expected crate::walk::WalkBuilder::build in {paths:?}"
+        );
+        // Must NOT contain directory segments
+        for p in &paths {
+            assert!(
+                !p.contains("crates::") && !p.contains("ignore::") && !p.contains("src::"),
+                "directory segment leaked into name_path: {p}"
+            );
+        }
+    }
+
+    #[test]
+    fn walk_file_single_crate_src_unchanged() {
+        // Single-crate `src/net.rs` paths must be unchanged.
+        let src = b"pub fn connect() {}\n";
+        let out = walk_file("src/net.rs", src);
+        let paths: Vec<&str> = out.symbols.iter().map(|s| s.name_path.as_str()).collect();
+        assert!(
+            paths.contains(&"crate::net::connect"),
+            "expected crate::net::connect in {paths:?}"
+        );
+    }
+
+    #[test]
+    fn walk_file_lib_rs_workspace_is_crate_root() {
+        let src = b"pub fn x() {}\n";
+        let out = walk_file("crates/foo/src/lib.rs", src);
+        let paths: Vec<&str> = out.symbols.iter().map(|s| s.name_path.as_str()).collect();
+        assert!(
+            paths.contains(&"crate::x"),
+            "expected crate::x (lib.rs = crate root) in {paths:?}"
+        );
+    }
+
+    // --- Fix 2: impl/trait/mod container signatures are header-only ---
+
+    #[test]
+    fn impl_signature_is_header_only() {
+        // A large impl block must produce a signature of just `impl WalkBuilder`, not the body.
+        let src = b"pub struct WalkBuilder;\n\
+                     impl WalkBuilder {\n\
+                         pub fn build(&self) -> bool { true }\n\
+                         pub fn new() -> Self { WalkBuilder }\n\
+                     }\n";
+        let out = walk_file("src/x.rs", src);
+        let impl_sym = out
+            .symbols
+            .iter()
+            .find(|s| s.kind == crate::facts::SymbolKind::ImplInherent)
+            .expect("ImplInherent symbol");
+        assert_eq!(
+            impl_sym.signature.trim(),
+            "impl WalkBuilder",
+            "impl signature should be header only, got: {:?}",
+            impl_sym.signature
+        );
+        // Sanity: no `{` in signature
+        assert!(
+            !impl_sym.signature.contains('{'),
+            "impl signature must not contain body opening brace: {:?}",
+            impl_sym.signature
+        );
+    }
+
+    #[test]
+    fn impl_trait_signature_is_header_only() {
+        let src = b"pub trait Foo { fn x(&self); }\n\
+                     pub struct Bar;\n\
+                     impl Foo for Bar {\n\
+                         fn x(&self) {}\n\
+                     }\n";
+        let out = walk_file("src/x.rs", src);
+        let impl_sym = out
+            .symbols
+            .iter()
+            .find(|s| s.kind == crate::facts::SymbolKind::ImplTrait)
+            .expect("ImplTrait symbol");
+        assert!(
+            !impl_sym.signature.contains('{'),
+            "ImplTrait signature must not contain body brace: {:?}",
+            impl_sym.signature
+        );
+        assert!(
+            impl_sym.signature.contains("impl") && impl_sym.signature.contains("for"),
+            "ImplTrait signature should contain impl...for: {:?}",
+            impl_sym.signature
+        );
+    }
+
+    #[test]
+    fn mod_item_signature_is_header_only() {
+        let src = b"pub mod walk {\n    pub fn f() {}\n}\n";
+        let out = walk_file("src/x.rs", src);
+        let mod_sym = out
+            .symbols
+            .iter()
+            .find(|s| s.kind == crate::facts::SymbolKind::Mod && s.name == "walk")
+            .expect("mod walk symbol");
+        assert!(
+            !mod_sym.signature.contains('{'),
+            "mod signature must not contain body brace: {:?}",
+            mod_sym.signature
+        );
+        assert_eq!(
+            mod_sym.signature.trim(),
+            "pub mod walk",
+            "mod signature should be header only, got: {:?}",
+            mod_sym.signature
+        );
+    }
+
+    #[test]
+    fn trait_item_signature_is_header_only() {
+        let src = b"pub trait Walker {\n    fn walk(&self);\n}\n";
+        let out = walk_file("src/x.rs", src);
+        let trait_sym = out
+            .symbols
+            .iter()
+            .find(|s| s.kind == crate::facts::SymbolKind::Trait)
+            .expect("Trait symbol");
+        assert!(
+            !trait_sym.signature.contains('{'),
+            "trait signature must not contain body brace: {:?}",
+            trait_sym.signature
+        );
+        assert_eq!(
+            trait_sym.signature.trim(),
+            "pub trait Walker",
+            "trait signature should be header only, got: {:?}",
+            trait_sym.signature
         );
     }
 }
