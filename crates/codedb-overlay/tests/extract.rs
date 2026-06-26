@@ -122,7 +122,7 @@ fn edit_leaf_same_symbol_names_supersede() {
 
     // New content: same symbol name `foo`, different body.
     let src_v2 = b"pub fn foo() -> u32 { 42 }\n".to_vec();
-    let delta = extract_into_overlay(path.clone(), BufferInput::Bytes(src_v2), &view, &ix);
+    let delta = extract_into_overlay(path.clone(), BufferInput::Bytes(src_v2), &view, &ix, None);
 
     // file_version checks.
     assert_eq!(delta.file_version.layer, LayerKind::Editor);
@@ -227,7 +227,7 @@ fn delete_symbol_is_invalidated() {
 
     // New version: only `bar` remains.
     let src_v2 = b"pub fn bar() {}\n".to_vec();
-    let delta = extract_into_overlay(path, BufferInput::Bytes(src_v2), &view, &ix);
+    let delta = extract_into_overlay(path, BufferInput::Bytes(src_v2), &view, &ix, None);
 
     let file_id = *ix
         .path_to_file
@@ -301,7 +301,7 @@ fn tombstone_invalidates_all_owned_facts() {
     let view = base_view(&durable);
     let path = RepoPath::new("src/lib.rs");
 
-    let delta = extract_into_overlay(path.clone(), BufferInput::Tombstone, &view, &ix);
+    let delta = extract_into_overlay(path.clone(), BufferInput::Tombstone, &view, &ix, None);
 
     // file_version checks.
     assert_eq!(delta.file_version.state, FileState::Tombstone);
@@ -378,7 +378,7 @@ fn new_file_not_in_index_has_no_shadows() {
     // "src/new.rs" was never in the snapshot.
     let path = RepoPath::new("src/new.rs");
     let src = b"pub fn fresh() {}\n".to_vec();
-    let delta = extract_into_overlay(path, BufferInput::Bytes(src), &view, &ix);
+    let delta = extract_into_overlay(path, BufferInput::Bytes(src), &view, &ix, None);
 
     assert!(
         delta.shadows.is_empty(),
@@ -427,6 +427,7 @@ fn layer_seq_increments_from_existing_editor_entry() {
         BufferInput::Bytes(b"pub fn orig() {}\n".to_vec()),
         &view,
         &ix,
+        None,
     );
 
     assert_eq!(

@@ -27,7 +27,7 @@ use codedb_extract::{
 };
 use codedb_query::index::Indexes;
 use codedb_resolve::Endpoint;
-use codedb_store::Hash;
+use codedb_store::{Hash, ObjectStore};
 use codedb_view::{
     effective::EffectiveView,
     stamp::ViewStamp,
@@ -56,6 +56,11 @@ use crate::{
 ///   for the new `FileVersion` and to build the scoped [`ViewStamp`]).
 /// - `ix` — the current in-memory [`Indexes`] (used to identify stale facts
 ///   that must be shadowed).
+/// - `store_root` — optional `(ObjectStore, root Hash)` for loading the full
+///   `RangeFact` set (including call-site ranges) from the durable snapshot.
+///   Pass `Some((&os, ix.root))` to enable correct `Calls`-edge derivation in
+///   the incremental re-resolution pass.  Pass `None` to use the def-range-only
+///   fallback (sufficient when call-site ranges are not needed).
 ///
 /// # Returns
 ///
@@ -71,6 +76,7 @@ pub fn extract_into_overlay(
     input: BufferInput,
     view: &EffectiveView,
     ix: &Indexes,
+    store_root: Option<(&ObjectStore, Hash)>,
 ) -> OverlayDelta {
     // ------------------------------------------------------------------
     // Step 1: build the new FileVersion at the Editor layer.
@@ -268,15 +274,19 @@ pub fn extract_into_overlay(
                 .any(|f| matches!(f, OverlayFact::Ref(r) if r.kind == RefKind::MacroInvoke));
 
             // (c) Opaque endpoint for any ref already in the index for this file.
+            //
+            // Check: does any ref occurrence owned by this file have a stored edge
+            // to `Endpoint::Opaque` in `edges_out`?  This means the old snapshot
+            // already could not see through a macro expansion at that call site.
+            //
+            // `edges_out` is keyed by the source endpoint id; for a ref occurrence,
+            // the key IS the ref id.  We look up each file-owned ref's id directly.
             let file_id_opt = ix.path_to_file.get(path.as_str()).copied();
             let has_opaque_ref = file_id_opt.is_some_and(|file_id| {
                 ix.refs.iter().filter(|r| r.file == file_id).any(|r| {
-                    // Check if this ref already resolved to an Opaque endpoint
-                    // in edges_out (meaning the resolver couldn't see through
-                    // the macro expansion in the old snapshot).
-                    ix.edges_out.values().flatten().any(|er| {
-                        matches!(&er.other, Endpoint::Opaque)
-                            && ix.refs.iter().any(|ref_fact| ref_fact.id == r.id)
+                    // Look up the edges emitted FROM this specific ref occurrence.
+                    ix.edges_out.get(&r.id).is_some_and(|ers| {
+                        ers.iter().any(|er| matches!(&er.other, Endpoint::Opaque))
                     })
                 })
             });
@@ -298,7 +308,7 @@ pub fn extract_into_overlay(
     // ------------------------------------------------------------------
     // Task 4: resolve cross-file incident edges.
     // ------------------------------------------------------------------
-    resolve_incident(&path, &mut delta, ix);
+    resolve_incident(&path, &mut delta, ix, store_root);
 
     delta
 }

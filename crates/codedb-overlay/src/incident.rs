@@ -16,12 +16,12 @@ use std::collections::{BTreeMap, HashSet};
 
 use codedb_query::index::Indexes;
 use codedb_resolve::{build_scopes, derive_implements_trait, derive_tests_covers, resolve_edges};
-use codedb_store::Hash;
+use codedb_store::{Hash, ObjectStore};
 use codedb_view::{stamp::ViewStamp, version::RepoPath};
 
 use crate::{
     delta::{OverlayDelta, OverlayFact},
-    materialize::effective_facts,
+    materialize::effective_facts_with_store,
     shadow::ShadowFact,
     view_facts::{cross_file_incident, file_owned},
 };
@@ -38,7 +38,7 @@ use crate::{
 ///    - Intra-file edges (both endpoints in `path`) via [`file_owned`].
 ///    - Cross-file edges and external ref-occurrence ids via [`cross_file_incident`].
 /// 2. Shadows all those old edges (`SupersededBy { old==new }` or `InvalidatedBy`).
-/// 3. Builds the effective merged fact set via [`effective_facts`].
+/// 3. Builds the effective merged fact set via [`effective_facts_with_store`].
 /// 4. Re-runs the full resolver pipeline (`resolve_edges` + `derive_implements_trait`
 ///    + `derive_tests_covers`) on the merged facts.
 /// 5. Appends all newly-resolved edges to `delta.new_facts` (edges whose logical
@@ -47,6 +47,18 @@ use crate::{
 ///
 /// The `in_view` stamp is derived from the changed file's [`FileVersion`] in
 /// `delta`, matching the convention in `extract.rs`.
+///
+/// # `store_root` parameter
+///
+/// When `store_root` is `Some((&os, root))`, the full `RangeFact` set
+/// (including call-site ranges for unchanged files) is loaded from the object
+/// store and used to build the merged `Loaded`.  This is required for the
+/// resolver's `build_encloser_index` to locate function-body enclosers for
+/// call-site ref occurrences, enabling correct `Calls`-edge derivation.
+///
+/// Pass `None` to fall back to the def-range-only reconstruction (safe for
+/// tombstones or contexts where the store is unavailable, but `Calls` edges
+/// from standalone-fn call-sites may be absent).
 ///
 /// # Note on re-resolution approach
 ///
@@ -58,7 +70,12 @@ use crate::{
 /// [`file_owned`]: crate::view_facts::file_owned
 /// [`cross_file_incident`]: crate::view_facts::cross_file_incident
 /// [`FileVersion`]: codedb_view::version::FileVersion
-pub fn resolve_incident(path: &RepoPath, delta: &mut OverlayDelta, ix: &Indexes) {
+pub fn resolve_incident(
+    path: &RepoPath,
+    delta: &mut OverlayDelta,
+    ix: &Indexes,
+    store_root: Option<(&ObjectStore, Hash)>,
+) {
     // ------------------------------------------------------------------
     // Step 1a: collect ALL old intra-file edge ids for `path`.
     // ------------------------------------------------------------------
@@ -86,7 +103,7 @@ pub fn resolve_incident(path: &RepoPath, delta: &mut OverlayDelta, ix: &Indexes)
     // ------------------------------------------------------------------
     // Step 2: build effective merged fact set.
     // ------------------------------------------------------------------
-    let loaded = effective_facts(ix, delta);
+    let loaded = effective_facts_with_store(ix, delta, store_root);
 
     // ------------------------------------------------------------------
     // Step 3: re-run the full resolver pipeline.

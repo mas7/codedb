@@ -119,6 +119,8 @@ struct SemanticEdge {
     kind_str: String,
     src: SemanticEndpoint,
     dst: SemanticEndpoint,
+    /// `format!("{:?}", confidence)` — makes Probable-vs-Exact divergences visible.
+    confidence_str: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -195,6 +197,7 @@ fn semantic_edges_from_indexes(ix: &Indexes) -> HashSet<SemanticEdge> {
                 kind_str: format!("{:?}", er.kind),
                 src: endpoint_to_semantic(&src_ep, ix),
                 dst: endpoint_to_semantic(&er.other, ix),
+                confidence_str: format!("{:?}", er.confidence),
             });
         }
     }
@@ -202,9 +205,13 @@ fn semantic_edges_from_indexes(ix: &Indexes) -> HashSet<SemanticEdge> {
 }
 
 /// Assert incremental == full at a single step, reporting exact diff on failure.
+///
+/// `store_root` — optional `(ObjectStore, root Hash)` for loading full range facts.
+/// Pass `Some((&os, ix.root))` to enable correct `Calls`-edge derivation.
 fn assert_incremental_eq_full_at_step(
     step: usize,
     base_ix: &Indexes,
+    store_root: Option<(&ObjectStore, Hash)>,
     changed_path: &str,
     new_content: Option<&[u8]>,
     full_v2_files: &[(&str, &str)],
@@ -215,7 +222,7 @@ fn assert_incremental_eq_full_at_step(
         Some(bytes) => BufferInput::Bytes(bytes.to_vec()),
         None => BufferInput::Tombstone,
     };
-    let delta = extract_into_overlay(path, input, &view, base_ix);
+    let delta = extract_into_overlay(path, input, &view, base_ix, store_root);
 
     // Shadow set.
     let shadowed_old_ids: HashSet<Hash> = delta
@@ -246,6 +253,7 @@ fn assert_incremental_eq_full_at_step(
                 kind_str: format!("{:?}", er.kind),
                 src: endpoint_to_semantic(&src_ep, base_ix),
                 dst: endpoint_to_semantic(&er.other, base_ix),
+                confidence_str: format!("{:?}", er.confidence),
             });
         }
     }
@@ -280,6 +288,7 @@ fn assert_incremental_eq_full_at_step(
                 kind_str: format!("{:?}", e.kind),
                 src: endpoint_to_semantic_from_map(&e.src, &sym_names, &file_paths),
                 dst: endpoint_to_semantic_from_map(&e.dst, &sym_names, &file_paths),
+                confidence_str: format!("{:?}", e.confidence),
             });
         }
     }
@@ -341,12 +350,20 @@ fn owned_plus_incident(ix: &Indexes, path: &RepoPath) -> HashSet<Hash> {
     universe
 }
 
-/// Check the minimal-ripple property for a single edit.
+/// Check the minimal-ripple property for a single edit (derivation-consistency tripwire).
 ///
-/// Every id in `delta_touched_ids(delta)` must be in `owned_plus_incident`.
-/// Note: new facts for a *new* file (path not in the old index) are exempt
-/// from this check because they have no prior universe membership — the delta
-/// is bounded by definition (the file never existed).
+/// Every id in `delta.shadows` (`shadow.old`) must be a member of
+/// `file_owned(P) ∪ incident(P)`.  This verifies that the implementation does
+/// NOT shadow facts it was not supposed to touch.
+///
+/// **Note:** this is a derivation-consistency tripwire, not an independent
+/// minimality proof.  It checks that shadows are bounded by the theoretical
+/// closure, but does not verify that the closure itself is minimal.  See
+/// `LIMITATIONS.md §7` for details.
+///
+/// New facts for a *new* file (path not in the old index) are exempt from
+/// this check because they have no prior universe membership — the delta is
+/// bounded by definition (the file never existed).
 fn assert_minimal_ripple(
     label: &str,
     ix: &Indexes,
@@ -359,7 +376,7 @@ fn assert_minimal_ripple(
         Some(bytes) => BufferInput::Bytes(bytes.to_vec()),
         None => BufferInput::Tombstone,
     };
-    let delta = extract_into_overlay(path.clone(), input, &view, ix);
+    let delta = extract_into_overlay(path.clone(), input, &view, ix, None);
 
     // If the path was not in the old index, there is no prior owned set to
     // bound against — skip the universe check.
@@ -504,6 +521,7 @@ fn immutability_durable_set_unchanged_after_overlay() {
         BufferInput::Bytes(b"pub fn foo() -> u32 { 99 }\npub fn aux() -> u32 { 2 }\n".to_vec()),
         &view,
         &ix,
+        None,
     );
 
     // Build effective_facts from the DURABLE index with an EMPTY delta to verify
@@ -570,12 +588,14 @@ fn immutability_dropping_all_deltas_restores_durable() {
         BufferInput::Bytes(b"pub fn foo() -> u32 { 1 }\n".to_vec()),
         &view,
         &ix,
+        None,
     );
     let _delta2 = extract_into_overlay(
         RepoPath::new("src/b.rs"),
         BufferInput::Bytes(b"pub fn bar() -> u32 { 10 }\n".to_vec()),
         &view,
         &ix,
+        None,
     );
 
     // "Drop all deltas" = the Indexes is still the durable one (immutable).
@@ -694,20 +714,22 @@ fn multi_step_differential_all_steps_hold() {
     let f = MultiStepFixtures::new();
 
     // Step 0 → 1: body edit to a.rs.
-    let (_tmp0, _os0, ix0) = build_indexes(&f.step0_base);
+    let (_tmp0, os0, ix0) = build_indexes(&f.step0_base);
     assert_incremental_eq_full_at_step(
         1,
         &ix0,
+        Some((&os0, ix0.root)),
         "src/a.rs",
         Some(b"pub fn foo() -> u32 { 42 }\npub fn aux() -> u32 { 2 }\n"),
         &f.step1_files,
     );
 
     // Step 1 → 2: add symbol to b.rs.
-    let (_tmp1, _os1, ix1) = build_indexes(&f.step1_files);
+    let (_tmp1, os1, ix1) = build_indexes(&f.step1_files);
     assert_incremental_eq_full_at_step(
         2,
         &ix1,
+        Some((&os1, ix1.root)),
         "src/b.rs",
         Some(b"pub fn bar() -> u32 { 10 }\npub fn user() -> u32 { 20 }\npub fn new_fn() {}\n"),
         &f.step2_files,
@@ -716,40 +738,44 @@ fn multi_step_differential_all_steps_hold() {
     // Step 2 → 3: rename foo → baz_foo in a.rs (cross-file rename ripple).
     // This is the critical step — b.rs had refs to foo; verify that the
     // incremental path produces the correct post-rename edge set.
-    let (_tmp2, _os2, ix2) = build_indexes(&f.step2_files);
+    let (_tmp2, os2, ix2) = build_indexes(&f.step2_files);
     assert_incremental_eq_full_at_step(
         3,
         &ix2,
+        Some((&os2, ix2.root)),
         "src/a.rs",
         Some(b"pub fn baz_foo() -> u32 { 42 }\npub fn aux() -> u32 { 2 }\n"),
         &f.step3_files,
     );
 
     // Step 3 → 4: delete `aux` from a.rs.
-    let (_tmp3, _os3, ix3) = build_indexes(&f.step3_files);
+    let (_tmp3, os3, ix3) = build_indexes(&f.step3_files);
     assert_incremental_eq_full_at_step(
         4,
         &ix3,
+        Some((&os3, ix3.root)),
         "src/a.rs",
         Some(b"pub fn baz_foo() -> u32 { 42 }\n"),
         &f.step4_files,
     );
 
     // Step 4 → 5: re-edit b.rs (overlay-shadows-overlay).
-    let (_tmp4, _os4, ix4) = build_indexes(&f.step4_files);
+    let (_tmp4, os4, ix4) = build_indexes(&f.step4_files);
     assert_incremental_eq_full_at_step(
         5,
         &ix4,
+        Some((&os4, ix4.root)),
         "src/b.rs",
         Some(b"pub fn bar() -> u32 { 999 }\npub fn user() -> u32 { 20 }\npub fn new_fn() {}\n"),
         &f.step5_files,
     );
 
     // Step 5 → 6: unrelated edit to c.rs.
-    let (_tmp5, _os5, ix5) = build_indexes(&f.step5_files);
+    let (_tmp5, os5, ix5) = build_indexes(&f.step5_files);
     assert_incremental_eq_full_at_step(
         6,
         &ix5,
+        Some((&os5, ix5.root)),
         "src/c.rs",
         Some(b"pub fn baz() -> u32 { 0 }\n"),
         &f.step6_files,
@@ -775,7 +801,13 @@ fn macro_fail_closed_macro_rules_definition() {
 
     // New content introduces a macro_rules! definition.
     let with_macro = b"macro_rules! m { ($x:expr) => { $x } }\npub fn foo() { let _ = m!(1); }\n";
-    let delta = extract_into_overlay(path, BufferInput::Bytes(with_macro.to_vec()), &view, &ix);
+    let delta = extract_into_overlay(
+        path,
+        BufferInput::Bytes(with_macro.to_vec()),
+        &view,
+        &ix,
+        None,
+    );
 
     assert!(
         delta.non_incremental,
@@ -800,6 +832,7 @@ fn macro_fail_closed_macro_invocation_println() {
         BufferInput::Bytes(with_macro_invoke.to_vec()),
         &view,
         &ix,
+        None,
     );
 
     assert!(
@@ -818,7 +851,13 @@ fn macro_fail_closed_plain_functions_are_incremental() {
     let path = RepoPath::new("src/lib.rs");
 
     let new_plain = b"pub fn alpha() -> u32 { 99 }\npub fn beta() -> bool { true }\n";
-    let delta = extract_into_overlay(path, BufferInput::Bytes(new_plain.to_vec()), &view, &ix);
+    let delta = extract_into_overlay(
+        path,
+        BufferInput::Bytes(new_plain.to_vec()),
+        &view,
+        &ix,
+        None,
+    );
 
     assert!(
         !delta.non_incremental,
@@ -834,7 +873,7 @@ fn macro_fail_closed_tombstone_is_incremental() {
 
     let view = base_view(&ix);
     let path = RepoPath::new("src/lib.rs");
-    let delta = extract_into_overlay(path, BufferInput::Tombstone, &view, &ix);
+    let delta = extract_into_overlay(path, BufferInput::Tombstone, &view, &ix, None);
 
     assert!(
         !delta.non_incremental,
@@ -867,7 +906,13 @@ fn delta_new_facts_not_shadowed_by_own_shadows() {
         ("src/c.rs", b"pub fn baz() -> u32 { 0 }\n"),
     ] {
         let path = RepoPath::new(path_str);
-        let delta = extract_into_overlay(path, BufferInput::Bytes(new_bytes.to_vec()), &view, &ix);
+        let delta = extract_into_overlay(
+            path,
+            BufferInput::Bytes(new_bytes.to_vec()),
+            &view,
+            &ix,
+            None,
+        );
 
         let shadow_old_ids: HashSet<Hash> = delta
             .shadows
@@ -909,6 +954,7 @@ fn effective_facts_count_matches_durable_minus_shadow_plus_new() {
         BufferInput::Bytes(b"pub fn foo() -> u32 { 100 }\npub fn aux() -> u32 { 2 }\n".to_vec()),
         &view,
         &ix,
+        None,
     );
 
     let loaded = effective_facts(&ix, &delta);
@@ -960,6 +1006,7 @@ fn effective_facts_fact_ids_consistent_with_symbols() {
         BufferInput::Bytes(b"pub fn foo() -> u32 { 55 }\npub fn aux() -> u32 { 2 }\n".to_vec()),
         &view,
         &ix,
+        None,
     );
 
     let loaded = effective_facts(&ix, &delta);
@@ -1002,6 +1049,7 @@ fn effective_facts_empty_delta_is_identity() {
         BufferInput::Bytes(b"pub fn foo() -> u32 { 1 }\npub fn aux() -> u32 { 2 }\n".to_vec()),
         &view,
         &ix,
+        None,
     );
 
     let empty_delta = codedb_overlay::delta::OverlayDelta {
@@ -1052,6 +1100,7 @@ fn effective_facts_btreeset_shadow_and_new_consistency() {
         BufferInput::Bytes(b"pub fn foo() -> u32 { 77 }\npub fn aux() -> u32 { 2 }\n".to_vec()),
         &view,
         &ix,
+        None,
     );
 
     let loaded = effective_facts(&ix, &delta);

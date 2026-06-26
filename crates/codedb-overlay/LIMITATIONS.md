@@ -93,8 +93,8 @@ A's delta.  Neither is done automatically.  The differential tests exercise case
 ## 5. Equivalence depends on v1 resolver determinism
 
 **What it does.**  The `incremental_eq_full` invariant is stated as semantic
-edge equality (same `(kind, src_name_path, dst_name_path)` tuples).  It relies
-on the v1 resolver (`resolve_edges` + `derive_implements_trait` +
+edge equality (same `(kind, src_name_path, dst_name_path, confidence)` tuples).
+It relies on the v1 resolver (`resolve_edges` + `derive_implements_trait` +
 `derive_tests_covers`) being deterministic: identical fact sets always produce
 identical edge sets.
 
@@ -102,3 +102,39 @@ identical edge sets.
 resolution with unordered output), the differential tests may produce spurious
 failures not caused by the overlay logic.  The current resolver is single-threaded
 and deterministic by construction; this limitation is moot for v1.
+
+---
+
+## 6. Single-overlay-on-durable scope (no delta chaining)
+
+**What it does.**  Each `OverlayDelta` is computed against the durable
+`Indexes` baseline — NOT against a prior delta.  The overlay system is
+**single-overlay-on-durable**: one in-flight delta per session, rebased on
+the same durable snapshot.
+
+**What is NOT supported.**  Chaining two deltas: materialising delta₁ →
+pseudo-Indexes, then computing delta₂ against that pseudo-Indexes, is not
+implemented.  The differential tests exercise case (a) — rebuilding the
+durable baseline after each step — which is correct but performs a full
+re-extract per step.
+
+**Independence of `effective_facts(durable, &empty_delta)`.**  An empty
+delta applied to the durable indexes is the identity: the resulting `Loaded`
+contains exactly the same facts as the durable snapshot.  This is verified
+by `immutability_durable_set_unchanged_after_overlay` and
+`effective_facts_empty_delta_is_identity`.
+
+---
+
+## 7. Minimal-ripple property test is a derivation-consistency tripwire
+
+**What it does.**  The `minimal_ripple_*` tests in `tests/property.rs` assert
+that every id in `delta.shadows` is a member of `file_owned(P) ∪ incident(P)`.
+This verifies that the implementation does NOT shadow facts it was not supposed
+to touch.
+
+**What it does NOT prove.**  This test is a derivation-consistency tripwire,
+not an independent minimality proof.  It checks that shadows are bounded by
+the theoretical closure, but does not verify that the closure itself is
+minimal.  Real minimality (the increment only re-resolves the smallest
+necessary subset of edges) is a Phase-05 concern.

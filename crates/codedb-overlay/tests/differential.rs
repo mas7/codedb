@@ -109,12 +109,18 @@ pub fn build_indexes_from_files(
 ///
 /// Uses `name_path` (for local symbols/files) instead of the id hash, because
 /// ids are snapshot-specific and change whenever file content changes.
+///
+/// `confidence_str` is included so that Probable-vs-Exact divergences are
+/// visible: if the incremental path and the full rebuild disagree on confidence,
+/// the edges will differ and the gate will fail.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct SemanticEdge {
     /// The edge kind, represented as its debug string (EdgeKind doesn't derive Hash).
     kind_str: String,
     src: SemanticEndpoint,
     dst: SemanticEndpoint,
+    /// `format!("{:?}", confidence)` — makes Probable-vs-Exact divergences visible.
+    confidence_str: String,
 }
 
 /// A stable endpoint representation.
@@ -226,6 +232,7 @@ fn semantic_edges_from_indexes(ix: &Indexes) -> HashSet<SemanticEdge> {
                 kind_str: format!("{:?}", er.kind),
                 src: endpoint_to_semantic(&src_ep, ix),
                 dst: endpoint_to_semantic(&er.other, ix),
+                confidence_str: format!("{:?}", er.confidence),
             };
             result.insert(sem);
         }
@@ -259,7 +266,7 @@ pub fn incremental_eq_full(
     // -----------------------------------------------------------------------
     // Build the base Indexes (v1).
     // -----------------------------------------------------------------------
-    let (_tmp_base, _os_base, base_ix) = build_indexes_from_files(base_files);
+    let (_tmp_base, os_base, base_ix) = build_indexes_from_files(base_files);
 
     // -----------------------------------------------------------------------
     // Build the EffectiveView for the base state.
@@ -285,7 +292,7 @@ pub fn incremental_eq_full(
         Some(bytes) => BufferInput::Bytes(bytes.to_vec()),
         None => BufferInput::Tombstone,
     };
-    let delta = extract_into_overlay(path, input, &view, &base_ix);
+    let delta = extract_into_overlay(path, input, &view, &base_ix, Some((&os_base, base_ix.root)));
 
     // -----------------------------------------------------------------------
     // Build the incremental semantic edge set.
@@ -335,6 +342,7 @@ pub fn incremental_eq_full(
                 kind_str: format!("{:?}", er.kind),
                 src: endpoint_to_semantic(&src_ep, &base_ix),
                 dst: endpoint_to_semantic(&er.other, &base_ix),
+                confidence_str: format!("{:?}", er.confidence),
             };
             incremental_sem.insert(sem);
         }
@@ -372,6 +380,7 @@ pub fn incremental_eq_full(
                 kind_str: format!("{:?}", e.kind),
                 src: endpoint_to_semantic_from_map(&e.src, &sym_names, &file_paths),
                 dst: endpoint_to_semantic_from_map(&e.dst, &sym_names, &file_paths),
+                confidence_str: format!("{:?}", e.confidence),
             };
             incremental_sem.insert(sem);
         }
@@ -538,5 +547,45 @@ fn incremental_eq_full_tombstone_removes_cross_file_edge() {
         None, // tombstone a.rs
         // v2: only b.rs remains, same content
         &[("src/b.rs", v1_b)],
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Case 5: Calls edges — standalone function call-site ranges
+// ---------------------------------------------------------------------------
+
+/// Changing the body of a callee while a caller in a different file calls it
+/// must leave the `Calls` edge intact in the incremental result.
+///
+/// This test exercises the call-site-range gap: the incremental path needs
+/// full range facts (not just def-range proxies) to emit a `Calls` edge from
+/// the caller's encloser lookup.  Without the full fact-set from the store,
+/// the `Calls` edge would be missing from the incremental path.
+#[test]
+fn incremental_eq_full_standalone_fn_calls_edge() {
+    // lib.rs declares modules a and b.
+    // a.rs defines `target`.
+    // b.rs defines `caller` that calls `target` via a use-import.
+    //
+    // Edit: change a.rs body (42 → 99).  caller's Calls edge must survive.
+    let v1_lib = "pub mod a;\npub mod b;\n";
+    let v1_a = "pub fn target() -> u32 { 42 }\n";
+    let v1_b = "use crate::a::target;\npub fn caller() -> u32 { target() }\n";
+
+    let v2_a = "pub fn target() -> u32 { 99 }\n";
+
+    incremental_eq_full(
+        &[
+            ("src/lib.rs", v1_lib),
+            ("src/a.rs", v1_a),
+            ("src/b.rs", v1_b),
+        ],
+        "src/a.rs",
+        Some(v2_a.as_bytes()),
+        &[
+            ("src/lib.rs", v1_lib),
+            ("src/a.rs", v2_a),
+            ("src/b.rs", v1_b),
+        ],
     );
 }
