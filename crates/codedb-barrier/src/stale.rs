@@ -259,7 +259,7 @@ mod tests {
         let packet = make_packet_with_header(file, content, ext.clone(), res.clone());
         let current_view = make_view(&[(file, content)]);
         let mut lin = Lineage::empty();
-        lin.add_tool_chain(&[ext.clone()]);
+        lin.add_tool_chain(std::slice::from_ref(&ext));
 
         let stale = stale_facts_packet(&packet, &current_view, &mut lin, ext, res)
             .expect("stale_facts_packet must succeed");
@@ -296,7 +296,7 @@ mod tests {
             in_view: empty_stamp(),
         }];
         let mut lin = Lineage::from_shadows(&shadows);
-        lin.add_tool_chain(&[ext.clone()]);
+        lin.add_tool_chain(std::slice::from_ref(&ext));
 
         let stale = stale_facts_packet(&packet, &current_view, &mut lin, ext, res)
             .expect("stale_facts_packet must succeed");
@@ -332,7 +332,7 @@ mod tests {
         let current_view = resolve(&durable, &worktree, &EditorOverlay::default());
 
         let mut lin = Lineage::empty();
-        lin.add_tool_chain(&[ext.clone()]);
+        lin.add_tool_chain(std::slice::from_ref(&ext));
 
         let stale = stale_facts_packet(&packet, &current_view, &mut lin, ext, res)
             .expect("stale_facts_packet must succeed");

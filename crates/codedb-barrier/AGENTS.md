@@ -2,11 +2,13 @@
 
 ## Purpose
 
-Enforces write freshness before a write reaches the store. The barrier checks
+v2 fail-closed write barrier. `stale_facts` / `check_freshness_before_write`
+enforce write freshness before a write reaches the store: the barrier checks
 whether the `ContextPacket` that the LLM used as context is still fresh against
 the current `EffectiveView`. If any fact in the packet is stale, orphaned, or
 otherwise non-`Current`, the write is blocked with a `WriteBlock` that explains
-why and suggests remedies.
+why and suggests remedies. When freshness cannot be determined (missing
+`view_header`) the barrier fails closed with `Block(UnknownFreshness)`.
 
 ## Public API
 

@@ -309,7 +309,7 @@ fn no_override_stale_packet_always_blocks_regardless_of_intent() {
 
     for reason in intents {
         let mut lin = Lineage::from_shadows(&shadows);
-        lin.add_tool_chain(&[tc.clone()]);
+        lin.add_tool_chain(std::slice::from_ref(&tc));
 
         let intent = WriteIntent {
             reason: reason.into(),
@@ -346,7 +346,7 @@ fn fail_closed_no_view_header_always_blocks_unknown_freshness() {
     let current_view = make_view(&[("src/lib.rs", b"pub fn foo() {}")]);
     let tc = tool_coord();
     let mut lin = Lineage::empty();
-    lin.add_tool_chain(&[tc.clone()]);
+    lin.add_tool_chain(std::slice::from_ref(&tc));
 
     let intent = make_intent("write without header");
     let decision =
@@ -403,7 +403,7 @@ fn integration_edit_block_remedy_allow() {
     // ---- Step 3: barrier check on stale packet ⇒ Block ----
     let intent = make_intent("write after edit");
     let mut lin_step3 = Lineage::from_shadows(&shadows);
-    lin_step3.add_tool_chain(&[tc.clone()]);
+    lin_step3.add_tool_chain(std::slice::from_ref(&tc));
     let decision = check_freshness_before_write(
         &packet,
         &intent,
@@ -434,7 +434,7 @@ fn integration_edit_block_remedy_allow() {
 
     // Re-run the barrier with a fresh lineage on the remedied packet.
     let mut lin_step4 = Lineage::from_shadows(&shadows);
-    lin_step4.add_tool_chain(&[tc.clone()]);
+    lin_step4.add_tool_chain(std::slice::from_ref(&tc));
 
     let remedied_decision = check_freshness_before_write(
         &remedied_packet,

@@ -580,7 +580,7 @@ mod tests {
         let packet = make_packet(file, content);
         let current_view = make_view_ev(&[(file, content)]);
         let mut lin = Lineage::empty();
-        lin.add_tool_chain(&[ext.clone()]);
+        lin.add_tool_chain(std::slice::from_ref(&ext));
 
         let decision = check_freshness_before_write(
             &packet,
@@ -623,7 +623,7 @@ mod tests {
             in_view: local_dummy_stamp(),
         }];
         let mut lin = Lineage::from_shadows(&shadows);
-        lin.add_tool_chain(&[ext.clone()]);
+        lin.add_tool_chain(std::slice::from_ref(&ext));
 
         let decision = check_freshness_before_write(
             &packet,
@@ -668,7 +668,7 @@ mod tests {
         // Packet still claims the file is present.
         let packet = make_packet(file, content);
         let mut lin = Lineage::empty();
-        lin.add_tool_chain(&[ext.clone()]);
+        lin.add_tool_chain(std::slice::from_ref(&ext));
 
         let decision = check_freshness_before_write(
             &packet,
@@ -731,7 +731,7 @@ mod tests {
         let ext = tool_coord("1.0.0");
         let res = tool_coord("1.0.0");
         let mut lin = Lineage::empty();
-        lin.add_tool_chain(&[ext.clone()]);
+        lin.add_tool_chain(std::slice::from_ref(&ext));
 
         let decision = check_freshness_before_write(
             &packet,
@@ -771,7 +771,7 @@ mod tests {
             in_view: local_dummy_stamp(),
         }];
         let mut lin = Lineage::from_shadows(&shadows);
-        lin.add_tool_chain(&[ext.clone()]);
+        lin.add_tool_chain(std::slice::from_ref(&ext));
 
         let decision = check_freshness_before_write(
             &packet,
@@ -844,7 +844,7 @@ mod tests {
         for reason in reasons {
             let packet = make_packet(file, old);
             let mut lin = Lineage::from_shadows(&shadows);
-            lin.add_tool_chain(&[ext.clone()]);
+            lin.add_tool_chain(std::slice::from_ref(&ext));
 
             let intent = WriteIntent {
                 reason: reason.into(),
