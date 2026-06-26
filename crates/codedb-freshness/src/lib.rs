@@ -26,4 +26,9 @@ pub mod classify;
 
 /// Constructs the [`vector::VersionVector`] for a derived fact and the
 /// [`classify::ViewVector`] for a live [`codedb_view::effective::EffectiveView`].
+///
+/// See [`view_vector::fact_vector_of`] for single-file (symbol/definition) facts
+/// and [`view_vector::fact_vector_of_edge`] for cross-file edge facts (`Calls`,
+/// `References`, `ImplementsTrait`, etc.).  Use [`view_vector::file_inputs_of`]
+/// to derive the view-vector path set from the fact vectors so they stay aligned.
 pub mod view_vector;

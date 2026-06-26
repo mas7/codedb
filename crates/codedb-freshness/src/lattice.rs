@@ -352,17 +352,15 @@ mod tests {
         fn prop_join_associative(a in arb_vv(), b in arb_vv(), c in arb_vv()) {
             let ab = join(&a, &b, &mut trivial());
             let bc = join(&b, &c, &mut trivial());
-            match (ab, bc) {
-                (Ok(ab), Ok(bc)) => {
-                    let ab_c = join(&ab, &c, &mut trivial());
-                    let a_bc = join(&a, &bc, &mut trivial());
-                    match (ab_c, a_bc) {
-                        (Ok(l), Ok(r)) => prop_assert_eq!(l, r),
-                        (Err(_), Err(_)) => {}
-                        _ => prop_assert!(false, "associativity violated"),
-                    }
+            // partial join failed; skip — only verify when both sides succeed
+            if let (Ok(ab), Ok(bc)) = (ab, bc) {
+                let ab_c = join(&ab, &c, &mut trivial());
+                let a_bc = join(&a, &bc, &mut trivial());
+                match (ab_c, a_bc) {
+                    (Ok(l), Ok(r)) => prop_assert_eq!(l, r),
+                    (Err(_), Err(_)) => {}
+                    _ => prop_assert!(false, "associativity violated"),
                 }
-                _ => {} // partial join failed; skip
             }
         }
 

@@ -12,6 +12,15 @@
 //! 3. **Fail-closed**: coords that are absent from the lineage never produce
 //!    `Current`, even when they happen to be equal by hash (the classifier
 //!    sees them as `NotComparable` and returns `Unknown`).
+//!
+//! 4. **Cross-file differential** (closes the zero-false-negative gate): a
+//!    cross-file edge fact built with the old single-file `fact_vector_of`
+//!    produces a false `Current` when the *other* file is edited, while the
+//!    new `fact_vector_of_edge` correctly returns `Stale`.
+//!
+//! 5. **Tool-version staleness**: a fact built at extractor `v0.26.0`, viewed
+//!    with extractor `v0.27.0` in a lineage that knows the `v0.26 → v0.27`
+//!    chain, returns `Stale`; the same coords with no chain give `Unknown`.
 
 use std::collections::BTreeMap;
 use std::process::Command;
@@ -21,7 +30,7 @@ use codedb_freshness::{
     classify::{freshness, Freshness, ViewVector},
     lineage::Lineage,
     vector::{InputId, VersionCoord, VersionVector},
-    view_vector::{fact_vector_of, view_vector_for},
+    view_vector::{fact_vector_of, fact_vector_of_edge, file_inputs_of, view_vector_for},
 };
 use codedb_overlay::{delta::BufferInput, extract::extract_into_overlay, shadow::ShadowFact};
 use codedb_query::index::Indexes;
@@ -197,7 +206,7 @@ proptest! {
             semver: "1.0.0".into(),
             commit: "abc".into(),
         };
-        lin.add_tool_chain(&[tool_coord.clone()]);
+        lin.add_tool_chain(std::slice::from_ref(&tool_coord));
 
         // Fact is at h0; its FileVersion has content_hash = hashes[0].
         let path = RepoPath::new("src/lib.rs");
@@ -225,7 +234,7 @@ proptest! {
             base_snapshot: Hash::of(b"snap"),
             stamp: ViewStamp::of(&resolved),
         };
-        let view_v = view_vector_for(&view, &[path.clone()], tool_coord.clone(), tool_coord.clone());
+        let view_v = view_vector_for(&view, std::slice::from_ref(&path), tool_coord.clone(), tool_coord.clone());
 
         let result = freshness(&fact_v, &view_v, &mut lin);
         if n == 0 {
@@ -307,7 +316,7 @@ fn differential_no_shadowed_fact_is_current() {
         commit: "deadbeef".into(),
     };
     let mut lin = Lineage::from_shadows(&delta.shadows);
-    lin.add_tool_chain(&[tool_coord.clone()]);
+    lin.add_tool_chain(std::slice::from_ref(&tool_coord));
 
     // The old file content hash (what the fact was derived from).
     let old_hash = view
@@ -327,7 +336,7 @@ fn differential_no_shadowed_fact_is_current() {
     let fact_v = fact_vector_of(&old_fv, &[], tool_coord.clone(), tool_coord.clone());
     let view_v = view_vector_for(
         &post_view,
-        &[path.clone()],
+        std::slice::from_ref(&path),
         tool_coord.clone(),
         tool_coord.clone(),
     );
@@ -386,12 +395,226 @@ proptest! {
 
         // Lineage knows only the tool coord, not the file content hashes.
         let mut lin = Lineage::empty();
-        lin.add_tool_chain(&[tool_coord.clone()]);
+        lin.add_tool_chain(std::slice::from_ref(&tool_coord));
 
         let result = freshness(&fact_v, &view_v, &mut lin);
         prop_assert!(
             result != Freshness::Current,
             "Unknown lineage coords must never produce Current; got {:?}",
+            result
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Property 4: Cross-file differential — the zero-false-negative gate
+//
+// Fixture: src/a.rs defines `target`; src/b.rs calls it.
+// An edge fact depends on BOTH files.
+//
+// With the OLD single-file builder (`fact_vector_of`), editing src/b.rs is
+// invisible when the fact is keyed only on src/a.rs — the classifier returns
+// Current (false positive).
+//
+// With the NEW `fact_vector_of_edge`, both files are keyed, so editing
+// src/b.rs changes the view coord for File(src/b.rs) → Stale (correct).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cross_file_edge_old_builder_false_current_new_builder_stale() {
+    // Initial content: a.rs defines `target`, b.rs calls it.
+    let a_content_old = b"pub fn target() {}";
+    let b_content_old = b"use crate::a::target; fn caller() { target(); }";
+
+    let path_a = RepoPath::new("src/a.rs");
+    let path_b = RepoPath::new("src/b.rs");
+
+    let a_hash_old = Hash::of(a_content_old);
+    let b_hash_old = Hash::of(b_content_old);
+
+    let a_fv_old = FileVersion {
+        path: path_a.clone(),
+        content_hash: a_hash_old,
+        layer: LayerKind::Durable,
+        layer_seq: 1,
+        state: FileState::Present,
+    };
+    let b_fv_old = FileVersion {
+        path: path_b.clone(),
+        content_hash: b_hash_old,
+        layer: LayerKind::Durable,
+        layer_seq: 1,
+        state: FileState::Present,
+    };
+
+    // Tool coord used for extractor and resolver (same version, no upgrade).
+    let tool = VersionCoord::Tool {
+        semver: "1.0.0".into(),
+        commit: "deadbeef".into(),
+    };
+
+    // Build a minimal lineage: just record b_hash_old → b_hash_new so the
+    // classifier knows the progression.
+    let b_content_new = b"use crate::a::target; fn caller() { target(); /* v2 */ }";
+    let b_hash_new = Hash::of(b_content_new);
+
+    let shadow = codedb_overlay::shadow::ShadowFact::SupersededBy {
+        old: b_hash_old,
+        new: b_hash_new,
+        in_view: codedb_view::stamp::ViewStamp::of(&BTreeMap::new()),
+    };
+    let mut lin = Lineage::from_shadows(&[shadow]);
+    lin.add_tool_chain(std::slice::from_ref(&tool));
+
+    // Post-edit view: a.rs unchanged, b.rs has new content.
+    let b_fv_new = FileVersion {
+        path: path_b.clone(),
+        content_hash: b_hash_new,
+        layer: LayerKind::Worktree,
+        layer_seq: 2,
+        state: FileState::Present,
+    };
+    let mut resolved = BTreeMap::new();
+    resolved.insert(path_a.clone(), a_fv_old.clone());
+    resolved.insert(path_b.clone(), b_fv_new);
+    let post_view = EffectiveView {
+        resolved: resolved.clone(),
+        base_snapshot: Hash::of(b"snap"),
+        stamp: codedb_view::stamp::ViewStamp::of(&resolved),
+    };
+
+    // -----------------------------------------------------------------------
+    // Part A: OLD builder — demonstrates the false-Current hole.
+    //
+    // The edge fact is keyed only on src/a.rs (the defining side).  Editing
+    // src/b.rs changes File(src/b.rs) in the view, but the fact vector has no
+    // File(src/b.rs) entry — the classifier sees no mismatched coord and
+    // returns Current (stale fact, but reported as fresh).
+    // -----------------------------------------------------------------------
+    {
+        // Build fact vector the old (broken) way: only a.rs keyed.
+        let fact_v_old_way = fact_vector_of(&a_fv_old, &[], tool.clone(), tool.clone());
+
+        // View vector must cover all File(_) keys in the fact — only a.rs here.
+        // (Using file_inputs_of to be explicit about what the old builder exposes.)
+        let paths = file_inputs_of(&[&fact_v_old_way]);
+        let view_v = view_vector_for(&post_view, &paths, tool.clone(), tool.clone());
+
+        let result = freshness(&fact_v_old_way, &view_v, &mut lin);
+        assert_eq!(
+            result,
+            Freshness::Current,
+            "OLD builder: editing b.rs is invisible when fact only keys a.rs — \
+             must demonstrate the false-Current hole (expected Current, got {:?})",
+            result
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Part B: NEW builder — fact_vector_of_edge — correctly catches the edit.
+    //
+    // Both src/a.rs and src/b.rs are keyed.  Editing src/b.rs changes
+    // File(src/b.rs) in the view; the lineage knows b_hash_old → b_hash_new
+    // so the classifier returns Stale (correct).
+    // -----------------------------------------------------------------------
+    {
+        let fact_v_edge = fact_vector_of_edge(
+            &[a_fv_old.clone(), b_fv_old.clone()],
+            &[],
+            tool.clone(),
+            tool.clone(),
+        );
+
+        // Derive paths from the fact vector — covers both a.rs and b.rs.
+        let paths = file_inputs_of(&[&fact_v_edge]);
+        let view_v = view_vector_for(&post_view, &paths, tool.clone(), tool.clone());
+
+        let result = freshness(&fact_v_edge, &view_v, &mut lin);
+        assert_eq!(
+            result,
+            Freshness::Stale,
+            "NEW builder (fact_vector_of_edge): editing b.rs must be detected as Stale \
+             (cross-file zero-false-negative gate), got {:?}",
+            result
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Property 5: Tool-version staleness
+//
+// A fact built at Extractor = v0.26.0, viewed with Extractor = v0.27.0, in a
+// lineage that has a v0.26 → v0.27 chain → Stale.
+// The same pair with NO tool chain → NotComparable → Unknown (never Current).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tool_version_upgrade_yields_stale_then_unknown() {
+    let v0_26 = VersionCoord::Tool {
+        semver: "0.26.0".into(),
+        commit: "aaa111".into(),
+    };
+    let v0_27 = VersionCoord::Tool {
+        semver: "0.27.0".into(),
+        commit: "bbb222".into(),
+    };
+
+    let path = RepoPath::new("src/lib.rs");
+    let content_hash = Hash::of(b"fn foo() {}");
+
+    // Shared file coord (unchanged across the tool upgrade).
+    let file_fv = FileVersion {
+        path: path.clone(),
+        content_hash,
+        layer: LayerKind::Durable,
+        layer_seq: 1,
+        state: FileState::Present,
+    };
+
+    // Fact was built with extractor v0.26.0.
+    let fact_v = fact_vector_of(&file_fv, &[], v0_26.clone(), v0_26.clone());
+
+    // View presents the same file content but extractor v0.27.0.
+    let mut view_coords = BTreeMap::new();
+    view_coords.insert(
+        InputId::File(path.clone()),
+        VersionCoord::Content(content_hash),
+    );
+    view_coords.insert(InputId::Extractor, v0_27.clone());
+    view_coords.insert(InputId::Resolver, v0_27.clone());
+    let view_v = ViewVector {
+        coords: view_coords,
+        tombstoned: std::collections::BTreeSet::new(),
+    };
+
+    // -----------------------------------------------------------------------
+    // Part A: lineage knows v0.26 → v0.27 → Stale.
+    // -----------------------------------------------------------------------
+    {
+        let mut lin = Lineage::empty();
+        lin.add_tool_chain(&[v0_26.clone(), v0_27.clone()]);
+
+        let result = freshness(&fact_v, &view_v, &mut lin);
+        assert_eq!(
+            result,
+            Freshness::Stale,
+            "Tool upgrade v0.26→v0.27 with known chain must yield Stale, got {:?}",
+            result
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Part B: no tool chain → NotComparable → Unknown (never Current).
+    // -----------------------------------------------------------------------
+    {
+        let mut lin = Lineage::empty();
+        // Neither v0_26 nor v0_27 is registered → NotComparable.
+
+        let result = freshness(&fact_v, &view_v, &mut lin);
+        assert_eq!(
+            result,
+            Freshness::Unknown,
+            "Tool upgrade with NO chain must yield Unknown (not Current), got {:?}",
             result
         );
     }

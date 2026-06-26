@@ -175,7 +175,7 @@ mod tests {
         let mut lin = Lineage::empty();
         // Register the coord so it is "known" (though Equal short-circuits before
         // the known-check, this ensures the test doesn't accidentally hit NotComparable).
-        lin.add_tool_chain(&[coord.clone()]);
+        lin.add_tool_chain(std::slice::from_ref(&coord));
 
         let _ = hash; // used to build coord via h(b"h0") above
         assert_eq!(freshness(&fact_v, &view_v, &mut lin), Freshness::Current);
@@ -199,8 +199,7 @@ mod tests {
         }];
         let mut lin = Lineage::from_shadows(&shadows);
 
-        let fact_v = VersionVector::empty()
-            .with(id.clone(), VersionCoord::Content(h0));
+        let fact_v = VersionVector::empty().with(id.clone(), VersionCoord::Content(h0));
 
         let mut coords = BTreeMap::new();
         coords.insert(id.clone(), VersionCoord::Content(h1));
@@ -221,8 +220,7 @@ mod tests {
         let p = path("src/gone.rs");
         let id = InputId::File(p.clone());
 
-        let fact_v = VersionVector::empty()
-            .with(id.clone(), c(b"some_content"));
+        let fact_v = VersionVector::empty().with(id.clone(), c(b"some_content"));
 
         // The view has tombstoned this id; coords is empty for it.
         let mut tombstoned = BTreeSet::new();
@@ -264,8 +262,7 @@ mod tests {
         let mut lin = Lineage::from_shadows(&shadows);
 
         // fact is at h1, view is at h2 — incomparable fork
-        let fact_v = VersionVector::empty()
-            .with(id.clone(), VersionCoord::Content(h1));
+        let fact_v = VersionVector::empty().with(id.clone(), VersionCoord::Content(h1));
 
         let mut coords = BTreeMap::new();
         coords.insert(id.clone(), VersionCoord::Content(h2));
@@ -286,8 +283,7 @@ mod tests {
         let p = path("src/lib.rs");
         let id = InputId::File(p.clone());
 
-        let fact_v = VersionVector::empty()
-            .with(id.clone(), c(b"h0"));
+        let fact_v = VersionVector::empty().with(id.clone(), c(b"h0"));
 
         // View has an empty coords map (and no tombstone for this id) → Unknown
         let view_v = ViewVector {
@@ -312,8 +308,7 @@ mod tests {
         let fact_coord = VersionCoord::Content(h(b"fact_unknown"));
         let view_coord = VersionCoord::Content(h(b"view_unknown"));
 
-        let fact_v = VersionVector::empty()
-            .with(id.clone(), fact_coord.clone());
+        let fact_v = VersionVector::empty().with(id.clone(), fact_coord.clone());
 
         let mut coords = BTreeMap::new();
         coords.insert(id.clone(), view_coord.clone());
@@ -350,8 +345,7 @@ mod tests {
         let mut lin = Lineage::from_shadows(&shadows);
 
         // fact is at h1 (newer), view is at h0 (older) → AheadOfView
-        let fact_v = VersionVector::empty()
-            .with(id.clone(), VersionCoord::Content(h1));
+        let fact_v = VersionVector::empty().with(id.clone(), VersionCoord::Content(h1));
 
         let mut coords = BTreeMap::new();
         coords.insert(id.clone(), VersionCoord::Content(h0));

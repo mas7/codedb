@@ -1,11 +1,27 @@
 //! Builders for [`VersionVector`] and [`ViewVector`] from live overlay data.
 //!
-//! [`fact_vector_of`] builds the version vector that represents all inputs
-//! used to derive a single fact from a [`FileVersion`].
+//! # Single-file vs. cross-file facts
 //!
-//! [`view_vector_for`] builds the [`ViewVector`] that represents what the
-//! current [`EffectiveView`] exposes for a set of file inputs, plus tool
-//! version coords.
+//! - [`fact_vector_of`] is for **file-owned facts** (e.g. `Defines`, symbol
+//!   declarations): the fact was extracted entirely from one file.  Only that
+//!   file's `File(path)` key is present in the result.
+//!
+//! - [`fact_vector_of_edge`] is for **cross-file facts** (e.g. `Calls`,
+//!   `References`, `ImplementsTrait`): the fact depends on the bytes of
+//!   *multiple* files.  Every file in `files` is keyed `File(fv.path) →
+//!   Content(fv.content_hash)` so that editing *any* endpoint invalidates the
+//!   fact.  Using `fact_vector_of` for cross-file facts keys only one file,
+//!   leaving edits to the other file(s) invisible — a false-`Current` hole.
+//!
+//! # Completeness contract for `view_vector_for`
+//!
+//! The `file_inputs` slice passed to [`view_vector_for`] **must be a superset
+//! of every `File(_)` key in every fact vector being classified**.  A missing
+//! entry yields `Unknown` (not `Current`) **only** when the fact vector also
+//! omits it — so callers **must** keep them aligned.
+//!
+//! Use [`file_inputs_of`] to derive the union of `File(_)` keys from a set of
+//! fact vectors; this guarantees the two sides can never drift.
 //!
 //! [`VersionVector`]: crate::vector::VersionVector
 //! [`ViewVector`]: crate::classify::ViewVector
@@ -50,10 +66,106 @@ pub fn fact_vector_of(
         .with(InputId::Resolver, resolver);
 
     for &upstream in upstreams {
-        vv = vv.with(InputId::UpstreamFact(upstream), VersionCoord::Content(upstream));
+        vv = vv.with(
+            InputId::UpstreamFact(upstream),
+            VersionCoord::Content(upstream),
+        );
     }
 
     vv
+}
+
+// ---------------------------------------------------------------------------
+// fact_vector_of_edge
+// ---------------------------------------------------------------------------
+
+/// Build the [`VersionVector`] for a **cross-file** derived fact (e.g. `Calls`,
+/// `References`, `ImplementsTrait`).
+///
+/// Unlike [`fact_vector_of`], which keys only the single owning file, this
+/// function keys **every** file in `files` as `File(fv.path) →
+/// Content(fv.content_hash)`.  This ensures that editing *any* endpoint of a
+/// cross-file edge is visible to the classifier — the view vector always
+/// contains a `File(_)` entry for each path (built by [`view_vector_for`]), so
+/// if any file's content changes the coord mismatches and the fact is `Stale`.
+///
+/// `upstream_facts` are genuine provenance fact IDs (hashes of upstream facts
+/// this edge logically depends on), keyed `UpstreamFact(h) → Content(h)`.
+///
+/// # Panics
+///
+/// Does not panic.  `files` may be empty (produces a vector with only
+/// `Extractor`/`Resolver`/upstream entries) though this is semantically
+/// vacuous for a real edge.
+pub fn fact_vector_of_edge(
+    files: &[FileVersion],
+    upstream_facts: &[Hash],
+    extractor: VersionCoord,
+    resolver: VersionCoord,
+) -> VersionVector {
+    let mut vv = VersionVector::empty()
+        .with(InputId::Extractor, extractor)
+        .with(InputId::Resolver, resolver);
+
+    for fv in files {
+        vv = vv.with(
+            InputId::File(fv.path.clone()),
+            VersionCoord::Content(fv.content_hash),
+        );
+    }
+
+    for &upstream in upstream_facts {
+        vv = vv.with(
+            InputId::UpstreamFact(upstream),
+            VersionCoord::Content(upstream),
+        );
+    }
+
+    vv
+}
+
+// ---------------------------------------------------------------------------
+// file_inputs_of
+// ---------------------------------------------------------------------------
+
+/// Derive the union of all `File(_)` keys from a set of [`VersionVector`]s.
+///
+/// Pass the resulting slice to [`view_vector_for`] to build a view vector
+/// that covers every file dependency declared by the fact vectors — this
+/// prevents the fact / view vectors from drifting apart.
+///
+/// ```
+/// # use codedb_freshness::view_vector::{fact_vector_of_edge, file_inputs_of, view_vector_for};
+/// # use codedb_freshness::vector::VersionCoord;
+/// # use codedb_view::version::{FileVersion, FileState, LayerKind, RepoPath};
+/// # use codedb_store::Hash;
+/// # fn dummy() {
+/// let tool = VersionCoord::Tool { semver: "1.0.0".into(), commit: "abc".into() };
+/// # let a_fv = FileVersion {
+/// #     path: RepoPath::new("src/a.rs"),
+/// #     content_hash: Hash::of(b"a"),
+/// #     layer: LayerKind::Durable, layer_seq: 1, state: FileState::Present,
+/// # };
+/// # let b_fv = FileVersion {
+/// #     path: RepoPath::new("src/b.rs"),
+/// #     content_hash: Hash::of(b"b"),
+/// #     layer: LayerKind::Durable, layer_seq: 1, state: FileState::Present,
+/// # };
+/// let fact_v = fact_vector_of_edge(&[a_fv, b_fv], &[], tool.clone(), tool.clone());
+/// let paths = file_inputs_of(&[&fact_v]);
+/// // `paths` now covers both File(src/a.rs) and File(src/b.rs).
+/// # }
+/// ```
+pub fn file_inputs_of(vectors: &[&VersionVector]) -> Vec<RepoPath> {
+    let mut seen = std::collections::BTreeSet::new();
+    for vv in vectors {
+        for id in vv.entries.keys() {
+            if let InputId::File(path) = id {
+                seen.insert(path.clone());
+            }
+        }
+    }
+    seen.into_iter().collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -61,6 +173,11 @@ pub fn fact_vector_of(
 // ---------------------------------------------------------------------------
 
 /// Build the [`ViewVector`] for a set of paths from an [`EffectiveView`].
+///
+/// **Completeness contract**: `file_inputs` must be a superset of every
+/// `File(_)` key in every fact vector being classified.  Use
+/// [`file_inputs_of`] to derive the correct set from the fact vectors
+/// themselves — this prevents the two sides from drifting apart.
 ///
 /// For each path in `file_inputs`:
 /// - If the view has a `Present` entry for it → `coords[File(path)] = Content(hash)`.
@@ -126,7 +243,11 @@ mod tests {
             .map(|(p, c)| (RepoPath::new(*p), h(c)))
             .collect();
         let durable = DurableSnapshot::from_files(base, file_list);
-        codedb_view::effective::resolve(&durable, &WorktreeOverlay::default(), &EditorOverlay::default())
+        codedb_view::effective::resolve(
+            &durable,
+            &WorktreeOverlay::default(),
+            &EditorOverlay::default(),
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -193,7 +314,7 @@ mod tests {
         let ext = tool_coord("1.0.0");
         let res = tool_coord("1.0.0");
 
-        let vv = view_vector_for(&view, &[path.clone()], ext.clone(), res.clone());
+        let vv = view_vector_for(&view, std::slice::from_ref(&path), ext.clone(), res.clone());
 
         let expected_hash = h(b"pub fn foo() {}");
         assert_eq!(
@@ -217,7 +338,7 @@ mod tests {
         let ext = tool_coord("1.0.0");
         let res = tool_coord("1.0.0");
 
-        let vv = view_vector_for(&view, &[path.clone()], ext, res);
+        let vv = view_vector_for(&view, std::slice::from_ref(&path), ext, res);
 
         assert!(
             vv.tombstoned.contains(&InputId::File(path.clone())),
@@ -239,17 +360,13 @@ mod tests {
         );
         let mut worktree = WorktreeOverlay::default();
         worktree.put(RepoPath::new("src/lib.rs"), None); // None = tombstone
-        let view = codedb_view::effective::resolve(
-            &durable,
-            &worktree,
-            &EditorOverlay::default(),
-        );
+        let view = codedb_view::effective::resolve(&durable, &worktree, &EditorOverlay::default());
 
         let path = RepoPath::new("src/lib.rs");
         let ext = tool_coord("1.0.0");
         let res = tool_coord("1.0.0");
 
-        let vv = view_vector_for(&view, &[path.clone()], ext, res);
+        let vv = view_vector_for(&view, std::slice::from_ref(&path), ext, res);
 
         assert!(
             vv.tombstoned.contains(&InputId::File(path.clone())),
