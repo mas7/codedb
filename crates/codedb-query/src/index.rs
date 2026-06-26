@@ -3,7 +3,7 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 
-use codedb_extract::facts::{FileFact, ImportFact, RangeFact, SymbolFact};
+use codedb_extract::facts::{FileFact, ImportFact, RangeFact, RefOccurrenceFact, SymbolFact};
 use codedb_resolve::{Confidence, EdgeKind, Endpoint};
 use codedb_store::{FactKind, Hash, Manifest, ObjectStore, Snapshot, StoreError};
 
@@ -87,6 +87,12 @@ pub struct Indexes {
     pub edges_in: HashMap<Hash, Vec<EdgeRef>>,
     /// All import facts.
     pub imports: Vec<ImportFact>,
+    /// All reference-occurrence facts, indexed for name-dependency closure queries.
+    ///
+    /// Each entry records an unresolved reference token found in source. The
+    /// [`RefOccurrenceFact::file`] field identifies the enclosing file and
+    /// [`RefOccurrenceFact::text`] holds the raw reference text for name matching.
+    pub refs: Vec<RefOccurrenceFact>,
 }
 
 impl Indexes {
@@ -112,6 +118,7 @@ impl Indexes {
         let range_raws = snap.scan_kind(FactKind::Range)?;
         let import_raws = snap.scan_kind(FactKind::Import)?;
         let edge_raws = snap.scan_kind(FactKind::Edge)?;
+        let ref_raws = snap.scan_kind(FactKind::RefOccurrence)?;
 
         // Decode files.
         let mut files: HashMap<Hash, FileFact> = HashMap::new();
@@ -140,6 +147,12 @@ impl Indexes {
         let mut imports: Vec<ImportFact> = Vec::with_capacity(import_raws.len());
         for raw in &import_raws {
             imports.push(ImportFact::from_raw(raw)?);
+        }
+
+        // Decode ref-occurrences.
+        let mut refs: Vec<RefOccurrenceFact> = Vec::with_capacity(ref_raws.len());
+        for raw in &ref_raws {
+            refs.push(RefOccurrenceFact::from_raw(raw)?);
         }
 
         // Build name indexes over symbols.
@@ -269,6 +282,7 @@ impl Indexes {
             edges_out,
             edges_in,
             imports,
+            refs,
         })
     }
 }

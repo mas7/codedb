@@ -24,6 +24,48 @@ pub struct Loaded {
 }
 
 impl Loaded {
+    /// Construct a `Loaded` directly from pre-built fact vectors and a root hash.
+    ///
+    /// This is the symmetric counterpart to [`load_snapshot`]: it accepts the
+    /// four fact vectors and the snapshot root hash, builds the private lookup
+    /// indexes (`sym_by_id`, `by_name_path`, `range_by_id`), and returns a
+    /// fully-initialized `Loaded`.
+    ///
+    /// Typical use: the overlay's incremental re-resolution path assembles an
+    /// updated fact set from the base snapshot plus overlay deltas and hands it
+    /// to the resolver without going through the object store.
+    #[must_use]
+    pub fn from_parts(
+        symbols: Vec<SymbolFact>,
+        imports: Vec<ImportFact>,
+        refs: Vec<RefOccurrenceFact>,
+        ranges: Vec<RangeFact>,
+        root: Hash,
+    ) -> Self {
+        let mut sym_by_id = HashMap::new();
+        let mut by_name_path: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, s) in symbols.iter().enumerate() {
+            sym_by_id.insert(s.id, i);
+            by_name_path.entry(s.name_path.clone()).or_default().push(i);
+        }
+
+        let mut range_by_id = HashMap::new();
+        for (i, r) in ranges.iter().enumerate() {
+            range_by_id.insert(r.id, i);
+        }
+
+        Self {
+            symbols,
+            imports,
+            refs,
+            ranges,
+            root,
+            sym_by_id,
+            by_name_path,
+            range_by_id,
+        }
+    }
+
     /// Look up a symbol by its logical id.
     #[must_use]
     pub fn symbol(&self, id: Hash) -> Option<&SymbolFact> {
