@@ -23,6 +23,8 @@ use codedb_freshsim::{
 };
 use codedb_memory::{
     change_fact::{Constraint, Reason, SuiteStatus, Verification},
+    change_graph::{build_change_graph, persist_change_graph},
+    cochange::CoChangeBackend,
     diff::parse_unified_diff,
     mechanical::compute_mechanical,
     record::{barrier_gate, ingest_observed_change, record_change_rich},
@@ -176,6 +178,14 @@ enum Cmd {
         /// Git rev range to replay (e.g. `HEAD~5..HEAD`).
         #[arg(long)]
         rev_range: String,
+    },
+    /// Build the provenance change graph (ChangedBy/SupersededBy/CoChange) from the change log.
+    BuildChangeGraph {
+        /// The store directory containing the change log.
+        store: PathBuf,
+        /// Unix timestamp (seconds) used for decayed-weight evaluation and top-N ranking.
+        #[arg(long)]
+        now: i64,
     },
 }
 
@@ -846,6 +856,42 @@ fn main() -> anyhow::Result<()> {
                 "ingested: {ingested}  skipped: {skipped}  total_log: {}",
                 log.len()
             );
+        }
+        Cmd::BuildChangeGraph { store, now } => {
+            let os = ObjectStore::open(&store)
+                .with_context(|| format!("open store {}", store.display()))?;
+            let graph =
+                build_change_graph(&os, &store).with_context(|| "build_change_graph failed")?;
+
+            persist_change_graph(&store, &graph).with_context(|| "persist_change_graph failed")?;
+
+            let n_pairs = graph.cochange_pair_count();
+            println!("changed_by:    {}", graph.changed_by.len());
+            println!("superseded_by: {}", graph.superseded_by.len());
+            println!("cochange_pairs:{n_pairs}");
+
+            // Top-5 pairs by decayed weight at `now`.
+            let mut pairs_with_weight: Vec<((codedb_store::Hash, codedb_store::Hash), f32)> = graph
+                .cochange
+                .pairs()
+                .into_iter()
+                .map(|(a, b)| {
+                    let w = graph.cochange.weight(a, b, now);
+                    ((a, b), w)
+                })
+                .collect();
+            pairs_with_weight.sort_by(|x, y| {
+                // Primary: descending weight; secondary: ascending (a, b) to break ties.
+                y.1.partial_cmp(&x.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| x.0.cmp(&y.0))
+            });
+
+            println!("top-5 pairs by weight(now={now}):");
+            for ((a, b), w) in pairs_with_weight.iter().take(5) {
+                let s = graph.cochange.support(*a, *b);
+                println!("  {} {} weight={:.4} support={}", a, b, w, s);
+            }
         }
         Cmd::Context {
             store,

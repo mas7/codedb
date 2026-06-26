@@ -10,12 +10,18 @@
 //! - [`record::record_change_rich`] — agent-narrated write path (through the v2 barrier).
 //! - [`record::ingest_observed_change`] — git-replay write path (no narration required).
 //! - [`store_log::append_change`] — idempotent, atomic append to the change log.
+//! - [`edges`] — provenance edge shapes: `ChangedBy`, `SupersededBy`, `CoChange`.
+//! - [`change_graph`] — build + persist the full provenance graph from the change log.
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 pub mod change_fact;
+pub mod change_graph;
+pub mod cochange;
 pub mod diff;
+pub mod edges;
 pub mod mechanical;
 pub mod reason_guard;
 pub mod record;
 pub mod store_log;
+pub mod supersede;
