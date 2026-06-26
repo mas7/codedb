@@ -1,0 +1,20 @@
+[package]
+name = "codedb-overlay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+codedb-view = { path = "../codedb-view" }
+codedb-extract = { path = "../codedb-extract" }
+codedb-resolve = { path = "../codedb-resolve" }
+codedb-query = { path = "../codedb-query" }
+codedb-store = { path = "../codedb-store" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
