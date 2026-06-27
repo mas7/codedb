@@ -7,6 +7,7 @@ repository.workspace = true
 description = "CodeDB v3 write path: content-addressed change-facts through the v2 barrier."
 
 [dependencies]
+tempfile = { workspace = true }
 codedb-store = { path = "../codedb-store" }
 codedb-extract = { path = "../codedb-extract" }
 codedb-query = { path = "../codedb-query" }

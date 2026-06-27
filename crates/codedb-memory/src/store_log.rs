@@ -53,6 +53,9 @@ pub enum MemoryError {
     /// The v2 barrier blocked the write (stale input — fail-closed).
     #[error("write blocked by freshness barrier: {0:?}")]
     Blocked(WriteBlock),
+    /// An external command (git, extract, resolve) failed during replay.
+    #[error("external command failed: {0}")]
+    External(String),
 }
 
 // ---------------------------------------------------------------------------
