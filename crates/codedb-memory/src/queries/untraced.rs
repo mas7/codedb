@@ -60,7 +60,7 @@ pub fn untraced_changes(view: &MemoryView, scope: &Scope) -> Vec<ChangeRef> {
         })
         .collect();
 
-    refs.sort_by(|a, b| b.seq.cmp(&a.seq));
+    refs.sort_by_key(|r| std::cmp::Reverse(r.seq));
     refs
 }
 

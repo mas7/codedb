@@ -287,7 +287,21 @@ fn run_edit_stage(
 
     for _ in 0..seeds.max(1) {
         let patch = editor.edit(&prompt)?;
-        let outcome = apply_and_test(repo, parent_sha, &patch, test_signal, timeout)?;
+        // Auto-detect the edit format: a SEARCH/REPLACE response (e.g. from the
+        // Azure gpt-4o editor) is applied via the robust string-replace path; a
+        // unified-diff response (e.g. MockEditor) goes through `git apply`.
+        let sr = crate::azure_editor::parse_search_replace(&patch);
+        let outcome = if sr.is_empty() {
+            apply_and_test(repo, parent_sha, &patch, test_signal, timeout)?
+        } else {
+            crate::azure_editor::apply_search_replace_and_test(
+                repo,
+                parent_sha,
+                &sr,
+                test_signal,
+                timeout,
+            )?
+        };
         if outcome.passed {
             pass_count += 1;
         }

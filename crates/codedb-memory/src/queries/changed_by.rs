@@ -70,7 +70,7 @@ pub fn changed_by(view: &MemoryView, target: &Target) -> Vec<ChangeRef> {
         .collect();
 
     // Descending by seq (most-recent first).
-    refs.sort_by(|a, b| b.seq.cmp(&a.seq));
+    refs.sort_by_key(|r| std::cmp::Reverse(r.seq));
     refs
 }
 

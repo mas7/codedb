@@ -1,12 +1,13 @@
 //! CodeDB command-line interface.
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 #![forbid(unsafe_code)]
+mod storyline_b;
 use anyhow::Context;
 use clap::{Parser, Subcommand, ValueEnum};
 use codedb_barrier::barrier::{WriteDecision, WriteIntent};
 use codedb_barrier::stale::StaleScope;
 use codedb_bench::{
-    edit_stage::MockEditor,
+    edit_stage::{EditorModel, MockEditor},
     gate::{assert_preregistration_immutable, assert_split_honored, evaluate, GateConfig, Outcome},
     run::{repo_head_sha, run_benchmark, RunConfig},
     snapshot::build_parent_snapshot,
@@ -292,6 +293,21 @@ enum Cmd {
     /// Run the v3 longitudinal gate on Storyline A and emit a Markdown report.
     V3Gate {
         /// Write the Markdown gate report to this path (stdout if omitted).
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
+    },
+    /// Run the v3 Storyline B regression-prevention experiment with Azure gpt-4o.
+    ///
+    /// Requires the environment variables:
+    ///   AZURE_OPENAI_ENDPOINT, AZURE_OPENAI_API_KEY, AZURE_OPENAI_DEPLOYMENT
+    V3StorylineB {
+        /// schema_recall_lift from Storyline A (default: 1.0 from the merged gate).
+        #[arg(long, default_value_t = 1.0)]
+        schema_recall_lift: f64,
+        /// cargo test timeout in seconds per arm per paraphrase.
+        #[arg(long, default_value_t = 120)]
+        timeout_secs: u64,
+        /// Write the Markdown report to this path (stdout if omitted).
         #[arg(long)]
         out: Option<std::path::PathBuf>,
     },
@@ -586,13 +602,19 @@ fn main() -> anyhow::Result<()> {
 
                 // Resolve editor model.
                 let mock_editor;
+                let azure_editor;
                 let editor_dyn: &dyn codedb_bench::edit_stage::EditorModel = match editor.as_str() {
                     "mock" => {
                         mock_editor = MockEditor::returning("");
                         &mock_editor
                     }
+                    "azure" => {
+                        azure_editor = codedb_bench::azure_editor::AzureOpenAiEditor::from_env()
+                            .map_err(|e| anyhow::anyhow!("--editor azure: {e}"))?;
+                        &azure_editor
+                    }
                     other => {
-                        anyhow::bail!("unknown --editor '{}' (supported: mock)", other);
+                        anyhow::bail!("unknown --editor '{}' (supported: mock, azure)", other);
                     }
                 };
 
@@ -1158,6 +1180,46 @@ fn main() -> anyhow::Result<()> {
                     eprintln!("v3-gate report written to {}", path.display());
                 }
                 None => print!("{report}"),
+            }
+        }
+        Cmd::V3StorylineB {
+            schema_recall_lift,
+            timeout_secs,
+            out,
+        } => {
+            let azure_editor = codedb_bench::azure_editor::AzureOpenAiEditor::from_env()
+                .map_err(|e| anyhow::anyhow!("Azure editor setup failed: {e}"))?;
+
+            let timeout = Duration::from_secs(timeout_secs);
+            eprintln!("Running v3 Storyline B with editor: {}", azure_editor.id());
+            eprintln!("  schema_recall_lift (from Storyline A): {schema_recall_lift}");
+            eprintln!("  timeout per arm: {timeout_secs}s");
+            eprintln!("  paraphrases: {}", storyline_b::PARAPHRASES.len());
+            eprintln!();
+
+            let report = storyline_b::run_storyline_b(&azure_editor, schema_recall_lift, timeout)
+                .with_context(|| "v3-storyline-b run failed")?;
+
+            let md = storyline_b::render_storyline_b_report(&report);
+
+            match &out {
+                Some(path) => {
+                    if let Some(parent) = path.parent() {
+                        std::fs::create_dir_all(parent)
+                            .with_context(|| format!("create dir {}", parent.display()))?;
+                    }
+                    std::fs::write(path, &md)
+                        .with_context(|| format!("write report to {}", path.display()))?;
+                    eprintln!("v3-storyline-b report written to {}", path.display());
+                }
+                None => print!("{md}"),
+            }
+
+            // Echo final verdict to stderr so CI can see it.
+            let (verdict, reasons) = &report.verdict;
+            eprintln!("Verdict: {:?}", verdict);
+            for r in reasons {
+                eprintln!("  {r}");
             }
         }
         Cmd::Context {
