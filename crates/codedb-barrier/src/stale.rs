@@ -242,6 +242,8 @@ mod tests {
             flags: vec![],
             advisory_seeds: vec![],
             view_header: Some(header),
+            memory: vec![],
+            mem_used_tokens: 0,
         }
     }
 
@@ -380,6 +382,8 @@ mod tests {
             flags: vec![],
             advisory_seeds: vec![],
             view_header: None,
+            memory: vec![],
+            mem_used_tokens: 0,
         };
 
         let current_view = make_view(&[]);

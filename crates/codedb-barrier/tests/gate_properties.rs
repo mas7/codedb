@@ -127,6 +127,8 @@ fn make_packet(files: &[(&str, &[u8])]) -> ContextPacket {
         flags: vec![],
         advisory_seeds: vec![],
         view_header: Some(header),
+        memory: vec![],
+        mem_used_tokens: 0,
     }
 }
 

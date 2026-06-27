@@ -377,6 +377,10 @@ mod tests {
             explicit_symbols: vec!["connect".to_owned()],
             token_budget: 4096,
             confidence_floor: codedb_resolve::Confidence::Textual,
+            memory_budget: None,
+            advisory_candidates: vec![],
+            memory_fragments: vec![],
+            reclaim_mem: false,
         };
 
         let seeds = seed(&ix, &req);
@@ -435,6 +439,10 @@ mod tests {
             explicit_symbols: vec![],
             token_budget: 4096,
             confidence_floor: codedb_resolve::Confidence::Textual,
+            memory_budget: None,
+            advisory_candidates: vec![],
+            memory_fragments: vec![],
+            reclaim_mem: false,
         };
 
         let seeds = seed(&ix, &req);
@@ -476,6 +484,10 @@ mod tests {
             explicit_symbols: vec![],
             token_budget: 4096,
             confidence_floor: codedb_resolve::Confidence::Textual,
+            memory_budget: None,
+            advisory_candidates: vec![],
+            memory_fragments: vec![],
+            reclaim_mem: false,
         };
 
         let seeds = seed(&ix, &req);
@@ -508,6 +520,10 @@ mod tests {
             explicit_symbols: vec![],
             token_budget: 4096,
             confidence_floor: codedb_resolve::Confidence::Textual,
+            memory_budget: None,
+            advisory_candidates: vec![],
+            memory_fragments: vec![],
+            reclaim_mem: false,
         };
 
         let seeds = seed(&ix, &req);
@@ -538,6 +554,10 @@ mod tests {
             explicit_symbols: vec![],
             token_budget: 4096,
             confidence_floor: codedb_resolve::Confidence::Textual,
+            memory_budget: None,
+            advisory_candidates: vec![],
+            memory_fragments: vec![],
+            reclaim_mem: false,
         };
         let seeds_connect = seed(&ix, &req_connect);
         let connect_seed = seeds_connect
@@ -581,6 +601,10 @@ mod tests {
             explicit_symbols: vec!["connect".to_owned()],
             token_budget: 4096,
             confidence_floor: codedb_resolve::Confidence::Textual,
+            memory_budget: None,
+            advisory_candidates: vec![],
+            memory_fragments: vec![],
+            reclaim_mem: false,
         };
 
         let seeds = seed(&ix, &req);
@@ -629,6 +653,10 @@ mod tests {
             explicit_symbols: explicit,
             token_budget: 4096,
             confidence_floor: codedb_resolve::Confidence::Textual,
+            memory_budget: None,
+            advisory_candidates: vec![],
+            memory_fragments: vec![],
+            reclaim_mem: false,
         };
 
         let seeds = seed(&ix, &req);
@@ -699,6 +727,10 @@ mod tests {
             explicit_symbols: names,
             token_budget: 4096,
             confidence_floor: codedb_resolve::Confidence::Textual,
+            memory_budget: None,
+            advisory_candidates: vec![],
+            memory_fragments: vec![],
+            reclaim_mem: false,
         };
 
         let seeds = seed(&ix, &req);
@@ -773,6 +805,10 @@ mod tests {
             explicit_symbols: vec![],
             token_budget: 4096,
             confidence_floor: codedb_resolve::Confidence::Textual,
+            memory_budget: None,
+            advisory_candidates: vec![],
+            memory_fragments: vec![],
+            reclaim_mem: false,
         };
 
         let seeds_a = seed(&ix, &req);

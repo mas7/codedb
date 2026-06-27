@@ -25,6 +25,21 @@ use crate::packet::{EdgeStep, SeedTrace};
 /// Distance-decay factor applied per BFS hop: `path_weight *= GAMMA` each hop.
 pub const GAMMA: f32 = 0.55;
 
+/// Advisory tier base score for CoChange candidates.
+///
+/// Structural scores are always `≥ 0`; this keeps the entire advisory band `< 0`.
+pub const ADVISORY_TIER: f32 = -1.0;
+
+/// Width of the advisory CoChange score band.
+///
+/// `strength * ADVISORY_SPAN` maps `[0.0, 1.0)` strength into the sub-zero band.
+pub const ADVISORY_SPAN: f32 = 0.5;
+
+/// Base score for ExactCoupling advisory candidates.
+///
+/// Multiplied by strength so the range is [0.0, 0.9), strictly below seed scores (≤ 1.2).
+pub const EXACT_COUPLING_BASE: f32 = 0.9;
+
 /// Returns the edge-type weight for a given [`EdgeKind`].
 ///
 /// Higher weight = edge carries stronger relevance signal.
@@ -77,6 +92,12 @@ pub struct Scored {
 ///
 /// Seeds themselves (depth 0) are included; the bonus rules apply to them too.
 ///
+/// Advisory candidates from `req.advisory_candidates` are injected after structural
+/// scoring.  `CoChange` candidates receive a score in `[-1.0, -0.5)` — strictly
+/// below every structural candidate (structural scores are always `≥ 0`).
+/// `ExactCoupling` candidates are injected at authority strength and may rank
+/// among structural candidates.
+///
 /// Sort order (descending relevance):
 /// 1. `score` descending.
 /// 2. Confidence of the last `why` edge descending (seeds with empty `why` use
@@ -84,7 +105,14 @@ pub struct Scored {
 /// 3. `name_path` of the symbol ascending.
 /// 4. `symbol` hash ascending (final determinism guard).
 #[must_use]
-pub fn rank(ix: &Indexes, seeds: &[SeedTrace], cands: &[Candidate]) -> Vec<Scored> {
+pub fn rank(
+    ix: &Indexes,
+    seeds: &[SeedTrace],
+    cands: &[Candidate],
+    req: &crate::packet::TaskRequest,
+) -> Vec<Scored> {
+    use crate::advisory::AdvisorySource;
+
     // Pre-compute seed symbol set and seed file set.
     let seed_symbol_set: HashSet<Hash> = seeds.iter().map(|s| s.symbol).collect();
 
@@ -104,6 +132,9 @@ pub fn rank(ix: &Indexes, seeds: &[SeedTrace], cands: &[Candidate]) -> Vec<Score
         }
         set
     };
+
+    // Build the set of structural symbol hashes (for advisory de-dup).
+    let structural_set: HashSet<Hash> = cands.iter().map(|c| c.symbol).collect();
 
     let mut scored: Vec<Scored> = cands
         .iter()
@@ -130,6 +161,47 @@ pub fn rank(ix: &Indexes, seeds: &[SeedTrace], cands: &[Candidate]) -> Vec<Score
             }
         })
         .collect();
+
+    // Inject advisory candidates.
+    // Use the first seed as the "from" for the synthetic EdgeStep.
+    let seed_ref = seeds
+        .first()
+        .map(|s| s.symbol)
+        .unwrap_or_else(|| Hash::of(b"advisory"));
+
+    for adv in &req.advisory_candidates {
+        // Skip if already present as a structural candidate (don't double-add).
+        if structural_set.contains(&adv.symbol) {
+            continue;
+        }
+
+        let (score, why_confidence) = match adv.source {
+            AdvisorySource::CoChange => {
+                // Strictly below all structural scores (structural ≥ 0).
+                // Clamp to [-1.0, -0.5) — the open upper bound is enforced by
+                // subtracting a small epsilon so strength=1.0 cannot reach -0.5.
+                let s = (ADVISORY_TIER + adv.strength.clamp(0.0, 1.0) * ADVISORY_SPAN)
+                    .clamp(ADVISORY_TIER, -0.5_f32 - f32::EPSILON);
+                (s, codedb_resolve::Confidence::Probable)
+            }
+            AdvisorySource::ExactCoupling => {
+                // Range [0.0, 0.9) — below seed scores (≤ 1.2).
+                let s = EXACT_COUPLING_BASE * adv.strength.clamp(0.0, 1.0);
+                (s, codedb_resolve::Confidence::Exact)
+            }
+        };
+
+        scored.push(Scored {
+            symbol: adv.symbol,
+            score,
+            depth: 1,
+            why: vec![EdgeStep {
+                from: seed_ref,
+                kind: codedb_resolve::EdgeKind::References,
+                confidence: why_confidence,
+            }],
+        });
+    }
 
     // Sort: score desc, last-edge-confidence desc, name_path asc, hash asc.
     scored.sort_by(|a, b| {
@@ -216,7 +288,7 @@ mod tests {
     use std::process::Command;
 
     use crate::expand::{expand, MAX_DEPTH, MAX_FRONTIER};
-    use crate::packet::{SeedSource, SeedTrace};
+    use crate::packet::{SeedSource, SeedTrace, TaskRequest};
 
     fn git(repo: &std::path::Path, args: &[&str]) {
         assert!(
@@ -273,6 +345,20 @@ mod tests {
         (tmp, os, root)
     }
 
+    fn base_req() -> TaskRequest {
+        TaskRequest {
+            text: String::new(),
+            cursor: None,
+            explicit_symbols: vec![],
+            token_budget: 2000,
+            confidence_floor: Confidence::Unknown,
+            memory_budget: None,
+            advisory_candidates: vec![],
+            memory_fragments: vec![],
+            reclaim_mem: false,
+        }
+    }
+
     fn make_seed(ix: &Indexes, name: &str, strength: f32) -> Option<SeedTrace> {
         let ids = ix.by_name.get(name)?;
         let id = *ids.first()?;
@@ -316,7 +402,12 @@ mod tests {
             MAX_FRONTIER,
             Confidence::Unknown,
         );
-        let ranked = rank(&ix, std::slice::from_ref(&seed), &exp.candidates);
+        let ranked = rank(
+            &ix,
+            std::slice::from_ref(&seed),
+            &exp.candidates,
+            &base_req(),
+        );
 
         // If there's a test candidate with TestsCovers edge, it should rank above
         // an equal-path-weight non-test candidate (bonus of 0.1).
@@ -359,8 +450,18 @@ mod tests {
             Confidence::Unknown,
         );
 
-        let r1 = rank(&ix, std::slice::from_ref(&seed), &exp.candidates);
-        let r2 = rank(&ix, std::slice::from_ref(&seed), &exp.candidates);
+        let r1 = rank(
+            &ix,
+            std::slice::from_ref(&seed),
+            &exp.candidates,
+            &base_req(),
+        );
+        let r2 = rank(
+            &ix,
+            std::slice::from_ref(&seed),
+            &exp.candidates,
+            &base_req(),
+        );
 
         assert_eq!(
             r1.len(),
@@ -399,7 +500,12 @@ mod tests {
             MAX_FRONTIER,
             Confidence::Unknown,
         );
-        let ranked = rank(&ix, std::slice::from_ref(&seed), &exp.candidates);
+        let ranked = rank(
+            &ix,
+            std::slice::from_ref(&seed),
+            &exp.candidates,
+            &base_req(),
+        );
 
         // The seed itself should appear (depth 0, path_weight = strength = 1.0).
         let seed_scored = ranked.iter().find(|s| s.symbol == seed.symbol);
@@ -420,5 +526,148 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn cochange_advisory_never_displaces_structural_candidates() {
+        // Property: for any structural candidates + any CoChange advisory set,
+        // no CoChange candidate ever sorts above a structural candidate.
+        // Also: structural relative order with advisory_candidates=[] is preserved.
+        let (_tmp, os, root) = build_fixture();
+        let ix = Indexes::build(&os, root).expect("build");
+
+        let seed = match make_seed(&ix, "connect", 1.0) {
+            Some(s) => s,
+            None => {
+                eprintln!("SKIP: connect not found");
+                return;
+            }
+        };
+
+        let exp = expand(
+            &ix,
+            std::slice::from_ref(&seed),
+            MAX_DEPTH,
+            MAX_FRONTIER,
+            Confidence::Unknown,
+        );
+
+        // Get v1 ranked order (no advisory).
+        let v1_ranked = rank(
+            &ix,
+            std::slice::from_ref(&seed),
+            &exp.candidates,
+            &base_req(),
+        );
+
+        // Inject a CoChange advisory with strength=1.0 for a phantom symbol.
+        let phantom = codedb_store::Hash::of(b"phantom_cochange_sym");
+        let req_with_advisory = TaskRequest {
+            advisory_candidates: vec![crate::advisory::AdvisoryCandidate {
+                symbol: phantom,
+                name_path: "phantom::sym".into(),
+                strength: 1.0,
+                source: crate::advisory::AdvisorySource::CoChange,
+            }],
+            ..base_req()
+        };
+        let ranked_with_adv = rank(
+            &ix,
+            std::slice::from_ref(&seed),
+            &exp.candidates,
+            &req_with_advisory,
+        );
+
+        // 1. No CoChange advisory ranks above any structural candidate.
+        let structural_scores: Vec<f32> = v1_ranked.iter().map(|s| s.score).collect();
+        for r in &ranked_with_adv {
+            if r.symbol == phantom {
+                // This is the CoChange advisory: must be below all structural scores.
+                let min_structural = structural_scores
+                    .iter()
+                    .cloned()
+                    .fold(f32::INFINITY, f32::min);
+                assert!(
+                    r.score < min_structural || structural_scores.is_empty(),
+                    "CoChange (score={}) must be below min structural score ({})",
+                    r.score,
+                    min_structural
+                );
+                // Score must be in [-1.0, -0.5).
+                assert!(
+                    r.score >= -1.0 && r.score < -0.5,
+                    "CoChange score {} must be in [-1.0, -0.5)",
+                    r.score
+                );
+            }
+        }
+
+        // 2. Structural relative order is preserved.
+        let structural_in_ranked: Vec<Hash> = ranked_with_adv
+            .iter()
+            .filter(|r| r.symbol != phantom)
+            .map(|r| r.symbol)
+            .collect();
+        let v1_order: Vec<Hash> = v1_ranked.iter().map(|r| r.symbol).collect();
+        assert_eq!(
+            structural_in_ranked, v1_order,
+            "structural relative order must be identical with and without advisory"
+        );
+    }
+
+    #[test]
+    fn exact_coupling_ranks_below_seed() {
+        let (_tmp, os, root) = build_fixture();
+        let ix = Indexes::build(&os, root).expect("build");
+
+        let seed = match make_seed(&ix, "connect", 1.0) {
+            Some(s) => s,
+            None => {
+                eprintln!("SKIP: connect not found");
+                return;
+            }
+        };
+
+        let exp = expand(
+            &ix,
+            std::slice::from_ref(&seed),
+            MAX_DEPTH,
+            MAX_FRONTIER,
+            Confidence::Unknown,
+        );
+
+        let phantom = codedb_store::Hash::of(b"phantom_exact_coupling");
+        let req_with_exact = TaskRequest {
+            advisory_candidates: vec![crate::advisory::AdvisoryCandidate {
+                symbol: phantom,
+                name_path: "phantom::coupled".into(),
+                strength: 1.0,
+                source: crate::advisory::AdvisorySource::ExactCoupling,
+            }],
+            ..base_req()
+        };
+
+        let ranked = rank(
+            &ix,
+            std::slice::from_ref(&seed),
+            &exp.candidates,
+            &req_with_exact,
+        );
+
+        let seed_entry = ranked
+            .iter()
+            .find(|s| s.symbol == seed.symbol)
+            .expect("seed must appear in ranked");
+        let exact_entry = ranked
+            .iter()
+            .find(|s| s.symbol == phantom)
+            .expect("ExactCoupling phantom must appear in ranked");
+
+        assert!(
+            exact_entry.score < seed_entry.score,
+            "ExactCoupling score ({}) must be BELOW seed score ({}) — ExactCoupling must not displace seeds",
+            exact_entry.score,
+            seed_entry.score
+        );
     }
 }

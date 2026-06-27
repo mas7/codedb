@@ -25,6 +25,7 @@ use codedb_memory::{
     change_fact::{Constraint, Reason, SuiteStatus, Verification},
     change_graph::{build_change_graph, persist_change_graph},
     cochange::CoChangeBackend,
+    context_memory::context_for_task_with_memory,
     diff::parse_unified_diff,
     edges::Target,
     freshness_bridge::reason_still_applies,
@@ -134,6 +135,20 @@ enum Cmd {
         /// Minimum edge confidence to traverse.
         #[arg(long, default_value = "probable")]
         min_confidence: ConfidenceArg,
+        /// Disable memory augmentation; output is byte-identical to the v1 baseline.
+        #[arg(long)]
+        no_memory: bool,
+        /// Token sub-budget reserved for memory fragments (activates memory augmentation).
+        /// If omitted and --no-memory is not set, falls back to the v1 path.
+        #[arg(long)]
+        mem_budget: Option<u32>,
+        /// Maximum co-change neighbours per seed file (only used with --mem-budget).
+        #[arg(long, default_value_t = 10)]
+        cc_k: usize,
+        /// Unix timestamp (seconds) for co-change decay evaluation.
+        /// Never reads the wall clock; pass a real timestamp for non-zero decay.
+        #[arg(long, default_value_t = 0)]
+        now: i64,
     },
     /// Run or evaluate the Phase 06 git-replay benchmark.
     Bench {
@@ -764,6 +779,8 @@ fn main() -> anyhow::Result<()> {
                 flags: vec![],
                 advisory_seeds: vec![],
                 view_header: Some(header),
+                memory: vec![],
+                mem_used_tokens: 0,
             };
 
             // Minimal lineage: just the tool chain.
@@ -1077,6 +1094,10 @@ fn main() -> anyhow::Result<()> {
             cursor,
             budget,
             min_confidence,
+            no_memory,
+            mem_budget,
+            cc_k,
+            now,
         } => {
             let os = ObjectStore::open(&store)
                 .with_context(|| format!("open store {}", store.display()))?;
@@ -1097,16 +1118,40 @@ fn main() -> anyhow::Result<()> {
                 })
                 .transpose()?;
 
-            let req = TaskRequest {
+            // Base request — memory_budget/candidates/fragments filled in below if needed.
+            let base_req = TaskRequest {
                 text: task,
                 cursor: cursor_parsed,
                 explicit_symbols: symbols,
                 token_budget: budget,
                 confidence_floor: min_confidence.into(),
+                memory_budget: None,
+                advisory_candidates: vec![],
+                memory_fragments: vec![],
+                reclaim_mem: false,
             };
 
-            let packet =
-                context_for_task(&os, root, &req).with_context(|| "context_for_task failed")?;
+            let packet = if no_memory {
+                context_for_task(&os, root, &base_req).with_context(|| "context_for_task failed")?
+            } else {
+                // Default: 15% of token budget for memory; caller may override with --mem-budget.
+                let effective_mb = mem_budget.unwrap_or(budget * 15 / 100);
+                match load_memory_view(&os, &store) {
+                    Ok(mem_view) => context_for_task_with_memory(
+                        &os,
+                        root,
+                        &base_req,
+                        &mem_view,
+                        effective_mb,
+                        cc_k,
+                        now,
+                    )
+                    .with_context(|| "context_for_task_with_memory failed")?,
+                    Err(_) => context_for_task(&os, root, &base_req)
+                        .with_context(|| "context_for_task failed")?,
+                }
+            };
+
             println!("{}", serde_json::to_string_pretty(&packet)?);
         }
     }

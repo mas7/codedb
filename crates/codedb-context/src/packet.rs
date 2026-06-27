@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// `TaskRequest` is an input type; it is intentionally not `Serialize` — callers own it and
 /// only the resulting [`ContextPacket`] is sent over the wire.
+#[derive(Clone)]
 pub struct TaskRequest {
     /// Free-text description of the task the LLM will perform.
     pub text: String,
@@ -20,6 +21,18 @@ pub struct TaskRequest {
     pub token_budget: u32,
     /// Minimum confidence an edge must have to be traversed.
     pub confidence_floor: Confidence,
+    /// Memory token sub-budget.
+    ///
+    /// `None` ⇒ pure v1 mode (no memory role, full `token_budget` for code).
+    /// `Some(m)` ⇒ reserve `m` tokens for [`MemoryFragment`]s; code gets
+    /// `token_budget.saturating_sub(m)`.
+    pub memory_budget: Option<u32>,
+    /// Advisory candidates injected by the memory layer (built by `codedb-memory`).
+    pub advisory_candidates: Vec<crate::advisory::AdvisoryCandidate>,
+    /// Memory fragments to pack into the reserved sub-budget.
+    pub memory_fragments: Vec<crate::advisory::MemoryFragment>,
+    /// When `true`, unused memory budget is reclaimed for code free-fill.
+    pub reclaim_mem: bool,
 }
 
 /// How much of a symbol's source body to include in a [`PackedItem`].
@@ -157,6 +170,16 @@ pub struct ContextPacket {
     /// preserving backward compatibility with existing consumers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view_header: Option<ResultViewHeader>,
+    /// Memory fragments packed into the reserved sub-budget.
+    ///
+    /// Empty when `memory_budget` was `None`; absent from JSON when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memory: Vec<crate::advisory::MemoryFragment>,
+    /// Total estimated tokens used by memory fragments.
+    ///
+    /// Zero (and absent from JSON) when no memory was packed.
+    #[serde(default, skip_serializing_if = "crate::packet::is_zero")]
+    pub mem_used_tokens: u32,
 }
 
 impl ContextPacket {
@@ -170,6 +193,12 @@ impl ContextPacket {
         self.view_header = header;
         self
     }
+}
+
+/// Returns `true` if `v == 0`; used as `skip_serializing_if` predicate.
+#[doc(hidden)]
+pub fn is_zero(v: &u32) -> bool {
+    *v == 0
 }
 
 #[cfg(test)]
@@ -211,6 +240,8 @@ mod tests {
             flags: vec![],
             advisory_seeds: vec![],
             view_header: None,
+            memory: vec![],
+            mem_used_tokens: 0,
         }
     }
 
@@ -239,6 +270,81 @@ mod tests {
         assert!(json.contains("refactor the parser"));
         assert!(json.contains("Explicit"));
         assert!(json.contains("FullBody"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Task 0: no-memory byte identity + serde round-trips
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn memory_none_packet_is_byte_identical_to_v1_baseline() {
+        // A packet built with memory=None should produce identical JSON to one
+        // built without the memory fields (the skip_serializing_if ensures keys absent).
+        let p_with_none = ContextPacket {
+            task: "t".into(),
+            snapshot: "snap".into(),
+            git_commit: "abc".into(),
+            budget: 100,
+            used_tokens: 0,
+            truncated: false,
+            dropped_count: 0,
+            seeds: vec![],
+            items: vec![],
+            flags: vec![],
+            advisory_seeds: vec![],
+            view_header: None,
+            memory: vec![],
+            mem_used_tokens: 0,
+        };
+
+        let json = serde_json::to_string_pretty(&p_with_none).expect("serialize");
+
+        // The `memory` and `mem_used_tokens` keys must be ABSENT.
+        assert!(
+            !json.contains("\"memory\""),
+            "memory=[] must produce no 'memory' key in JSON; got: {json}"
+        );
+        assert!(
+            !json.contains("\"mem_used_tokens\""),
+            "mem_used_tokens=0 must produce no 'mem_used_tokens' key in JSON; got: {json}"
+        );
+    }
+
+    #[test]
+    fn memory_fragment_round_trips_serde() {
+        use crate::advisory::{FragKind, FreshnessTag, MemoryFragment};
+        use codedb_resolve::Confidence;
+        let frag = MemoryFragment {
+            text: "CONSTRAINT (still applies): buffer must not exceed 64 KiB".into(),
+            source_change: "deadbeef".into(),
+            freshness: FreshnessTag::Applies,
+            kind: FragKind::Invariant,
+            confidence: Confidence::Exact,
+            est_tokens: 12,
+        };
+        let json = serde_json::to_string(&frag).expect("serialize");
+        let back: MemoryFragment = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back.text, frag.text);
+        assert_eq!(back.freshness, frag.freshness);
+        assert_eq!(back.kind, frag.kind);
+        assert_eq!(back.est_tokens, frag.est_tokens);
+    }
+
+    #[test]
+    fn advisory_candidate_round_trips_serde() {
+        use crate::advisory::{AdvisoryCandidate, AdvisorySource};
+        use codedb_store::Hash;
+        let cand = AdvisoryCandidate {
+            symbol: Hash::of(b"sym"),
+            name_path: "crate::db::sql_keys".into(),
+            strength: 0.7,
+            source: AdvisorySource::CoChange,
+        };
+        let json = serde_json::to_string(&cand).expect("serialize");
+        let back: AdvisoryCandidate = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back.symbol, cand.symbol);
+        assert_eq!(back.name_path, cand.name_path);
+        assert_eq!(back.source, cand.source);
     }
 
     // -----------------------------------------------------------------------

@@ -55,12 +55,12 @@ pub fn context_for_task(
     // ------------------------------------------------------------------
     // 4. Rank.
     // ------------------------------------------------------------------
-    let scored = rank(&ix, &seeds, &exp.candidates);
+    let scored = rank(&ix, &seeds, &exp.candidates, req);
 
     // ------------------------------------------------------------------
     // 5. Pack.
     // ------------------------------------------------------------------
-    let packed = pack(&ix, &scored, &seeds, req.token_budget);
+    let packed = pack(&ix, &scored, &seeds, req);
 
     // ------------------------------------------------------------------
     // 6. Flags.
@@ -140,6 +140,8 @@ pub fn context_for_task(
         flags,
         advisory_seeds: vec![],
         view_header: None,
+        memory: packed.memory,
+        mem_used_tokens: packed.mem_used,
     })
 }
 
@@ -222,6 +224,10 @@ mod tests {
             explicit_symbols: vec!["target".to_owned()],
             token_budget: 2000,
             confidence_floor: Confidence::Textual,
+            memory_budget: None,
+            advisory_candidates: vec![],
+            memory_fragments: vec![],
+            reclaim_mem: false,
         }
     }
 
@@ -355,10 +361,10 @@ mod tests {
         );
 
         // Ample-budget sanity check: with budget 2000 both fits should be under budget.
-        let exact_scored = rank(&ix, &exact_seeds, &exact_exp.candidates);
-        let textual_scored = rank(&ix, &textual_seeds, &textual_exp.candidates);
-        let exact_packet = crate::pack::pack(&ix, &exact_scored, &exact_seeds, 2000);
-        let textual_packet = crate::pack::pack(&ix, &textual_scored, &textual_seeds, 2000);
+        let exact_scored = rank(&ix, &exact_seeds, &exact_exp.candidates, &exact_req);
+        let textual_scored = rank(&ix, &textual_seeds, &textual_exp.candidates, &textual_req);
+        let exact_packet = crate::pack::pack(&ix, &exact_scored, &exact_seeds, &exact_req);
+        let textual_packet = crate::pack::pack(&ix, &textual_scored, &textual_seeds, &textual_req);
         // Under ample budget both should fit without overrun (ample-budget-only assertion).
         assert!(
             exact_packet.used < 2000,

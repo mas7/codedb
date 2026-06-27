@@ -459,6 +459,8 @@ mod tests {
             flags: vec![],
             advisory_seeds: vec![],
             view_header: None,
+            memory: vec![],
+            mem_used_tokens: 0,
         }
     }
 

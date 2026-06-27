@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+pub mod advisory;
 pub mod context;
 pub mod expand;
 pub mod pack;

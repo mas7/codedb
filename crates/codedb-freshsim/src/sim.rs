@@ -237,6 +237,8 @@ fn make_sim_packet(
         flags: vec![],
         advisory_seeds: vec![],
         view_header: Some(header),
+        memory: vec![],
+        mem_used_tokens: 0,
     };
 
     (packet, packet_inputs)

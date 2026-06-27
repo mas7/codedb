@@ -156,6 +156,10 @@ fn budget_discipline_and_est_tokens_consistency() {
                     explicit_symbols: symbols.iter().map(|s| s.to_string()).collect(),
                     token_budget: budget,
                     confidence_floor: floor,
+                    memory_budget: None,
+                    advisory_candidates: vec![],
+                    memory_fragments: vec![],
+                    reclaim_mem: false,
                 };
 
                 let packet = context_for_task(&os, root, &req).expect("context_for_task");
@@ -228,6 +232,10 @@ fn determinism() {
         explicit_symbols: vec!["target".to_owned()],
         token_budget: 4000,
         confidence_floor: Confidence::Textual,
+        memory_budget: None,
+        advisory_candidates: vec![],
+        memory_fragments: vec![],
+        reclaim_mem: false,
     };
 
     let p1 = context_for_task(&os, root, &req).expect("context_for_task 1");
@@ -359,6 +367,10 @@ fn flag_surfacing_low_confidence_edge() {
         explicit_symbols: vec!["caller".to_owned()],
         token_budget: 4000,
         confidence_floor: Confidence::Exact,
+        memory_budget: None,
+        advisory_candidates: vec![],
+        memory_fragments: vec![],
+        reclaim_mem: false,
     };
     let packet = context_for_task(&os, root, &req).expect("context_for_task");
     assert!(
@@ -409,6 +421,10 @@ fn advisory_seeds_always_empty() {
             explicit_symbols: vec!["target".to_owned()],
             token_budget: budget,
             confidence_floor: Confidence::Textual,
+            memory_budget: None,
+            advisory_candidates: vec![],
+            memory_fragments: vec![],
+            reclaim_mem: false,
         };
         let packet = context_for_task(&os, root, &req).expect("context_for_task");
         assert!(

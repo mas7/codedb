@@ -66,6 +66,10 @@ pub fn codedb_arm(
         explicit_symbols: vec![],
         token_budget: budget,
         confidence_floor: Confidence::Probable,
+        memory_budget: None,
+        advisory_candidates: vec![],
+        memory_fragments: vec![],
+        reclaim_mem: false,
     };
 
     let packet = context_for_task(&snap.os, snap.root, &req)

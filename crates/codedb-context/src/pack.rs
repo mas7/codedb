@@ -46,17 +46,21 @@ pub fn est_tokens(byte_len: u32) -> u32 {
 // Output type
 // ---------------------------------------------------------------------------
 
-/// Result of one packing pass.
-pub struct Packed {
+/// Result of one packing pass (code items + memory fragments).
+pub struct PackedWithMemory {
     /// Items selected for inclusion, in emission order.
     pub items: Vec<PackedItem>,
-    /// Total estimated tokens consumed by `items`.
+    /// Total estimated tokens consumed by code `items`.
     pub used: u32,
     /// `true` when at least one ranked candidate was dropped or a seed was
     /// downgraded from `FullBody` to `Signature`.
     pub truncated: bool,
     /// Number of `scored` candidates that received no emitted item.
     pub dropped: u32,
+    /// Memory fragments packed into the memory sub-budget.
+    pub memory: Vec<crate::advisory::MemoryFragment>,
+    /// Total estimated tokens consumed by memory fragments.
+    pub mem_used: u32,
 }
 
 // ---------------------------------------------------------------------------
@@ -69,14 +73,33 @@ pub struct Packed {
 /// the four-reserve strategy described in the module doc.  Seeds are always
 /// included at minimum `Signature` mode.
 ///
+/// When `req.memory_budget = Some(m)`, `m` tokens are reserved for memory
+/// fragments and the code budget is `req.token_budget.saturating_sub(m)`.
+/// Memory fragments from `req.memory_fragments` are greedily packed into the
+/// reserved `m` tokens in input order.  When `req.reclaim_mem = true`, any
+/// unused portion of `m` is added back to the free-fill code budget.
+///
 /// # Invariant
 ///
-/// `packed.used <= budget` holds EXCEPT for irreducible seed-signature
+/// `packed.used <= code_budget` holds EXCEPT for irreducible seed-signature
 /// minimums: when a seed cannot fit as `FullBody` it is always emitted as
 /// `Signature` at its TRUE token cost (never clamped), and `truncated` is set.
 /// Steps 2-4 never exceed the budget.
 #[must_use]
-pub fn pack(ix: &Indexes, scored: &[Scored], seeds: &[SeedTrace], budget: u32) -> Packed {
+pub fn pack(
+    ix: &Indexes,
+    scored: &[Scored],
+    seeds: &[SeedTrace],
+    req: &crate::packet::TaskRequest,
+) -> PackedWithMemory {
+    // ------------------------------------------------------------------
+    // Code budget: subtract memory reservation.
+    // ------------------------------------------------------------------
+    let budget = match req.memory_budget {
+        None => req.token_budget,
+        Some(m) => req.token_budget.saturating_sub(m),
+    };
+
     // ------------------------------------------------------------------
     // Reserve budgets (integer fractions; free = remainder ≈ 30 %).
     // ------------------------------------------------------------------
@@ -85,6 +108,44 @@ pub fn pack(ix: &Indexes, scored: &[Scored], seeds: &[SeedTrace], budget: u32) -
     let sigs_budget: u32 = budget * 20 / 100;
     // free_budget = what's left after the three named reserves.
     // We compute it dynamically from `budget - total_used` at Step 4.
+
+    // ------------------------------------------------------------------
+    // Pre-pack memory when reclaim_mem=true so unused_mem can extend
+    // the step-4 free-fill ceiling (unused MEMORY → CODE, not the reverse).
+    // ------------------------------------------------------------------
+    let (reclaim_pre_memory, reclaim_pre_mem_used): (
+        Option<Vec<crate::advisory::MemoryFragment>>,
+        u32,
+    ) = if req.reclaim_mem {
+        match req.memory_budget {
+            None => (None, 0),
+            Some(mem_budget) => {
+                let mut acc = 0u32;
+                let mut frags = Vec::new();
+                for frag in &req.memory_fragments {
+                    if acc + frag.est_tokens <= mem_budget {
+                        acc += frag.est_tokens;
+                        frags.push(frag.clone());
+                    }
+                }
+                (Some(frags), acc)
+            }
+        }
+    } else {
+        (None, 0)
+    };
+
+    // Free-fill ceiling: code_budget extended by any unused memory budget.
+    let free_fill_ceil: u32 = if req.reclaim_mem {
+        match req.memory_budget {
+            None => budget,
+            Some(mem_budget) => {
+                budget.saturating_add(mem_budget.saturating_sub(reclaim_pre_mem_used))
+            }
+        }
+    } else {
+        budget
+    };
 
     // ------------------------------------------------------------------
     // Index helpers.
@@ -314,16 +375,19 @@ pub fn pack(ix: &Indexes, scored: &[Scored], seeds: &[SeedTrace], budget: u32) -
             .map(|f| f.path.clone())
             .unwrap_or_default();
 
-        let (mode, cost, item_text) = if total_used + est_full <= budget {
+        let (mode, cost, item_text) = if total_used + est_full <= free_fill_ceil {
             (SliceMode::FullBody, est_full, None)
-        } else if total_used + est_sig <= budget {
+        } else if total_used + est_sig <= free_fill_ceil {
             (SliceMode::Signature, est_sig, Some(sym.signature.clone()))
         } else {
             continue;
         };
 
         total_used += cost;
-        debug_assert!(total_used <= budget, "HARD INVARIANT violated in free fill");
+        debug_assert!(
+            total_used <= free_fill_ceil,
+            "HARD INVARIANT violated in free fill"
+        );
 
         included.insert(sym_id);
         items.push(PackedItem {
@@ -340,7 +404,7 @@ pub fn pack(ix: &Indexes, scored: &[Scored], seeds: &[SeedTrace], budget: u32) -
     }
 
     // ------------------------------------------------------------------
-    // Finalize.
+    // Finalize code packing.
     // ------------------------------------------------------------------
     // dropped = scored candidates that never got an item.
     let dropped = scored
@@ -350,11 +414,36 @@ pub fn pack(ix: &Indexes, scored: &[Scored], seeds: &[SeedTrace], budget: u32) -
 
     let truncated = dropped > 0 || seed_downgraded || total_used > budget;
 
-    Packed {
+    // ------------------------------------------------------------------
+    // Memory fragment packing.
+    // ------------------------------------------------------------------
+    let (memory, mem_used) = match req.memory_budget {
+        None => (vec![], 0u32),
+        Some(mem_budget) => {
+            if req.reclaim_mem {
+                // Pre-packed above; unused portion was already donated to free-fill.
+                (reclaim_pre_memory.unwrap_or_default(), reclaim_pre_mem_used)
+            } else {
+                let mut mem_used_acc: u32 = 0;
+                let mut frags: Vec<crate::advisory::MemoryFragment> = Vec::new();
+                for frag in &req.memory_fragments {
+                    if mem_used_acc + frag.est_tokens <= mem_budget {
+                        mem_used_acc += frag.est_tokens;
+                        frags.push(frag.clone());
+                    }
+                }
+                (frags, mem_used_acc)
+            }
+        }
+    };
+
+    PackedWithMemory {
         items,
         used: total_used,
         truncated,
         dropped,
+        memory,
+        mem_used,
     }
 }
 
@@ -387,7 +476,7 @@ mod tests {
     use std::process::Command;
 
     use crate::expand::{expand, MAX_DEPTH, MAX_FRONTIER};
-    use crate::packet::{SeedSource, SeedTrace};
+    use crate::packet::{SeedSource, SeedTrace, TaskRequest};
     use crate::rank::rank;
 
     fn git(repo: &std::path::Path, args: &[&str]) {
@@ -445,6 +534,24 @@ mod tests {
         (tmp, os, root)
     }
 
+    fn base_req() -> TaskRequest {
+        req_with_budget(2000)
+    }
+
+    fn req_with_budget(budget: u32) -> TaskRequest {
+        TaskRequest {
+            text: String::new(),
+            cursor: None,
+            explicit_symbols: vec![],
+            token_budget: budget,
+            confidence_floor: Confidence::Textual,
+            memory_budget: None,
+            advisory_candidates: vec![],
+            memory_fragments: vec![],
+            reclaim_mem: false,
+        }
+    }
+
     fn make_seed_for(ix: &Indexes, name: &str) -> Option<SeedTrace> {
         let id = *ix.by_name.get(name)?.first()?;
         let name_path = ix
@@ -480,8 +587,13 @@ mod tests {
             MAX_FRONTIER,
             Confidence::Textual,
         );
-        let scored = rank(&ix, std::slice::from_ref(&seed), &exp.candidates);
-        let packed = pack(&ix, &scored, std::slice::from_ref(&seed), 2000);
+        let scored = rank(
+            &ix,
+            std::slice::from_ref(&seed),
+            &exp.candidates,
+            &base_req(),
+        );
+        let packed = pack(&ix, &scored, std::slice::from_ref(&seed), &base_req());
 
         let target_item = packed
             .items
@@ -516,8 +628,18 @@ mod tests {
             MAX_FRONTIER,
             Confidence::Textual,
         );
-        let scored = rank(&ix, std::slice::from_ref(&seed), &exp.candidates);
-        let packed = pack(&ix, &scored, std::slice::from_ref(&seed), 5);
+        let scored = rank(
+            &ix,
+            std::slice::from_ref(&seed),
+            &exp.candidates,
+            &base_req(),
+        );
+        let packed = pack(
+            &ix,
+            &scored,
+            std::slice::from_ref(&seed),
+            &req_with_budget(5),
+        );
 
         // Seed must appear even with tiny budget (may exceed budget for irreducible sig).
         assert!(packed.truncated, "tiny budget must be truncated");
@@ -561,10 +683,20 @@ mod tests {
             MAX_FRONTIER,
             Confidence::Textual,
         );
-        let scored = rank(&ix, std::slice::from_ref(&seed), &exp.candidates);
+        let scored = rank(
+            &ix,
+            std::slice::from_ref(&seed),
+            &exp.candidates,
+            &base_req(),
+        );
 
         for budget in [1u32, 10, 50, 1000] {
-            let packed = pack(&ix, &scored, std::slice::from_ref(&seed), budget);
+            let packed = pack(
+                &ix,
+                &scored,
+                std::slice::from_ref(&seed),
+                &req_with_budget(budget),
+            );
             // used must equal the exact sum of all emitted items' est_tokens.
             let sum: u32 = packed.items.iter().map(|i| i.est_tokens).sum();
             assert_eq!(
@@ -611,10 +743,15 @@ mod tests {
             MAX_FRONTIER,
             Confidence::Textual,
         );
-        let scored = rank(&ix, std::slice::from_ref(&seed), &exp.candidates);
+        let scored = rank(
+            &ix,
+            std::slice::from_ref(&seed),
+            &exp.candidates,
+            &base_req(),
+        );
 
-        let p1 = pack(&ix, &scored, std::slice::from_ref(&seed), 2000);
-        let p2 = pack(&ix, &scored, std::slice::from_ref(&seed), 2000);
+        let p1 = pack(&ix, &scored, std::slice::from_ref(&seed), &base_req());
+        let p2 = pack(&ix, &scored, std::slice::from_ref(&seed), &base_req());
 
         assert_eq!(
             p1.items.len(),
@@ -633,7 +770,7 @@ mod tests {
         let (_tmp, os, root) = build_two_file_fixture();
         let ix = Indexes::build(&os, root).expect("build indexes");
 
-        let packed = pack(&ix, &[], &[], 1000);
+        let packed = pack(&ix, &[], &[], &req_with_budget(1000));
         assert_eq!(packed.used, 0);
         assert!(!packed.truncated);
         assert_eq!(packed.dropped, 0);
@@ -660,8 +797,13 @@ mod tests {
             MAX_FRONTIER,
             Confidence::Textual,
         );
-        let scored = rank(&ix, std::slice::from_ref(&seed), &exp.candidates);
-        let packed = pack(&ix, &scored, std::slice::from_ref(&seed), 2000);
+        let scored = rank(
+            &ix,
+            std::slice::from_ref(&seed),
+            &exp.candidates,
+            &base_req(),
+        );
+        let packed = pack(&ix, &scored, std::slice::from_ref(&seed), &base_req());
 
         for item in &packed.items {
             let expected = match item.mode {
@@ -697,8 +839,166 @@ mod tests {
         };
 
         // Pass empty scored — seed should still appear.
-        let packed = pack(&ix, &[], std::slice::from_ref(&seed), 2000);
+        let packed = pack(&ix, &[], std::slice::from_ref(&seed), &base_req());
         let has_seed = packed.items.iter().any(|i| i.symbol == seed.symbol);
         assert!(has_seed, "seed must appear even when scored is empty");
+    }
+
+    #[test]
+    fn memory_budget_none_is_v1_identical() {
+        let (_tmp, os, root) = build_two_file_fixture();
+        let ix = Indexes::build(&os, root).expect("build indexes");
+        let seed = match make_seed_for(&ix, "target") {
+            Some(s) => s,
+            None => {
+                eprintln!("SKIP");
+                return;
+            }
+        };
+        let exp = expand(
+            &ix,
+            std::slice::from_ref(&seed),
+            MAX_DEPTH,
+            MAX_FRONTIER,
+            Confidence::Textual,
+        );
+        let base_r = base_req();
+        let scored = rank(&ix, std::slice::from_ref(&seed), &exp.candidates, &base_r);
+        let packed = pack(&ix, &scored, std::slice::from_ref(&seed), &base_r);
+        assert!(
+            packed.memory.is_empty(),
+            "memory_budget=None must yield no memory fragments"
+        );
+        assert_eq!(packed.mem_used, 0);
+    }
+
+    #[test]
+    fn memory_budget_code_budget_isolated() {
+        // Two calls with memory_budget=Some(m): one with fragments, one without.
+        // Both should produce the same items (code budget = token_budget - m).
+        let (_tmp, os, root) = build_two_file_fixture();
+        let ix = Indexes::build(&os, root).expect("build indexes");
+        let seed = match make_seed_for(&ix, "target") {
+            Some(s) => s,
+            None => {
+                eprintln!("SKIP");
+                return;
+            }
+        };
+        let exp = expand(
+            &ix,
+            std::slice::from_ref(&seed),
+            MAX_DEPTH,
+            MAX_FRONTIER,
+            Confidence::Textual,
+        );
+        let mem_budget = 500u32;
+        let req_no_frags = TaskRequest {
+            text: String::new(),
+            cursor: None,
+            explicit_symbols: vec![],
+            token_budget: 2000,
+            confidence_floor: Confidence::Textual,
+            memory_budget: Some(mem_budget),
+            advisory_candidates: vec![],
+            memory_fragments: vec![],
+            reclaim_mem: false,
+        };
+        use crate::advisory::{FragKind, FreshnessTag, MemoryFragment};
+        let req_with_frags = TaskRequest {
+            memory_fragments: vec![MemoryFragment {
+                text: "CONSTRAINT: buffer must be ≤ 64 KiB".into(),
+                source_change: "deadbeef".into(),
+                freshness: FreshnessTag::Applies,
+                kind: FragKind::Invariant,
+                confidence: Confidence::Exact,
+                est_tokens: 10,
+            }],
+            ..req_no_frags.clone()
+        };
+        let scored = rank(
+            &ix,
+            std::slice::from_ref(&seed),
+            &exp.candidates,
+            &req_no_frags,
+        );
+        let p_no = pack(&ix, &scored, std::slice::from_ref(&seed), &req_no_frags);
+        let p_with = pack(&ix, &scored, std::slice::from_ref(&seed), &req_with_frags);
+        // Code items must be identical.
+        assert_eq!(
+            p_no.items.len(),
+            p_with.items.len(),
+            "code items must be identical"
+        );
+        for (a, b) in p_no.items.iter().zip(p_with.items.iter()) {
+            assert_eq!(a.symbol, b.symbol, "item symbol must match");
+        }
+        // With fragments: memory non-empty.
+        assert!(!p_with.memory.is_empty(), "fragments must be packed");
+        assert!(p_with.mem_used > 0);
+    }
+
+    #[test]
+    fn reclaim_mem_no_frags_code_budget_extends_to_full_token_budget() {
+        // token_budget=20, memory_budget=15 → code_budget=5.
+        // reclaim_mem=true + no frags → unused_mem=15, free_fill_ceil=20.
+        // reclaim_mem=false → free_fill_ceil=5.
+        // The second symbol (target, reachable via Calls from caller) must fit in
+        // step 4 under free_fill_ceil=20 but NOT under free_fill_ceil=5.
+        let (_tmp, os, root) = build_two_file_fixture();
+        let ix = Indexes::build(&os, root).expect("build indexes");
+        let seed = match make_seed_for(&ix, "caller") {
+            Some(s) => s,
+            None => {
+                eprintln!("SKIP: caller not found");
+                return;
+            }
+        };
+        let exp = expand(
+            &ix,
+            std::slice::from_ref(&seed),
+            MAX_DEPTH,
+            MAX_FRONTIER,
+            Confidence::Textual,
+        );
+
+        let req_reclaim = TaskRequest {
+            text: String::new(),
+            cursor: None,
+            explicit_symbols: vec![],
+            token_budget: 20,
+            confidence_floor: Confidence::Textual,
+            memory_budget: Some(15),
+            advisory_candidates: vec![],
+            memory_fragments: vec![], // no frags → all 15 mem tokens available to reclaim
+            reclaim_mem: true,
+        };
+        let req_no_reclaim = TaskRequest {
+            reclaim_mem: false,
+            ..req_reclaim.clone()
+        };
+
+        let scored = rank(
+            &ix,
+            std::slice::from_ref(&seed),
+            &exp.candidates,
+            &req_reclaim,
+        );
+        let p_reclaim = pack(&ix, &scored, std::slice::from_ref(&seed), &req_reclaim);
+        let p_no_reclaim = pack(&ix, &scored, std::slice::from_ref(&seed), &req_no_reclaim);
+
+        assert!(
+            p_reclaim.items.len() > p_no_reclaim.items.len(),
+            "reclaim_mem=true+no_frags must produce more code items than reclaim_mem=false \
+             (unused mem spills into code free-fill); \
+             reclaim={} no_reclaim={}",
+            p_reclaim.items.len(),
+            p_no_reclaim.items.len()
+        );
+        assert!(
+            p_reclaim.memory.is_empty(),
+            "no frags → memory must be empty"
+        );
+        assert_eq!(p_reclaim.mem_used, 0);
     }
 }
