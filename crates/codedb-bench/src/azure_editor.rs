@@ -108,6 +108,128 @@ impl AzureOpenAiEditor {
     }
 }
 
+impl AzureOpenAiEditor {
+    /// Multi-turn chat completion against the Azure deployment.
+    ///
+    /// `messages` is a list of `(role, content)` pairs where `role` is one of
+    /// `"system"`, `"user"`, or `"assistant"`.  Returns the assistant's reply
+    /// text (the `choices[0].message.content`).
+    ///
+    /// Shares the robust transport with [`AzureOpenAiEditor::edit`]: status-aware
+    /// retry with exponential backoff on transient failures (429/5xx/empty), and
+    /// graceful degradation to an empty string on a persistent or non-retryable
+    /// failure (so a benchmark loop is never aborted by one bad call).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BenchError`] only on local I/O failure (temp file / curl spawn).
+    pub fn chat(&self, messages: &[(String, String)]) -> Result<String, BenchError> {
+        let msg_json: Vec<serde_json::Value> = messages
+            .iter()
+            .map(|(role, content)| serde_json::json!({"role": role, "content": content}))
+            .collect();
+        let body = serde_json::json!({
+            "messages": msg_json,
+            "temperature": 0,
+            "max_tokens": 4096
+        });
+        let body_str = serde_json::to_string(&body)
+            .map_err(|e| BenchError::Gate(format!("serialize body: {e}")))?;
+
+        let endpoint = self.endpoint.trim_end_matches('/');
+        let url = format!(
+            "{endpoint}/openai/deployments/{dep}/chat/completions?api-version={ver}",
+            dep = self.deployment,
+            ver = self.api_version,
+        );
+
+        const MAX_ATTEMPTS: u32 = 8;
+        let mut attempt: u32 = 0;
+        loop {
+            attempt += 1;
+
+            let mut body_file = tempfile::NamedTempFile::new().map_err(BenchError::Io)?;
+            body_file
+                .write_all(body_str.as_bytes())
+                .map_err(BenchError::Io)?;
+            body_file.flush().map_err(BenchError::Io)?;
+
+            let output = Command::new("curl")
+                .args([
+                    "-s",
+                    "-w",
+                    "\n__META__%{http_code}|%header{retry-after}",
+                    "-X",
+                    "POST",
+                ])
+                .arg(&url)
+                .arg("-H")
+                .arg("Content-Type: application/json")
+                .arg("-H")
+                .arg(format!("api-key: {}", self.api_key))
+                .arg("-d")
+                .arg(format!("@{}", body_file.path().display()))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .map_err(BenchError::Io)?;
+            drop(body_file);
+
+            let raw = String::from_utf8_lossy(&output.stdout).into_owned();
+            // Tail format: "<body>\n__META__<http_code>|<retry-after-seconds>".
+            let (body_part, status_code, retry_after_secs): (&str, u16, Option<u64>) =
+                match raw.rsplit_once("__META__") {
+                    Some((b, meta)) => {
+                        let (code, ra) = meta.split_once('|').unwrap_or((meta, ""));
+                        (
+                            b,
+                            code.trim().parse().unwrap_or(0),
+                            ra.trim().parse::<u64>().ok(),
+                        )
+                    }
+                    None => (raw.as_str(), 0, None),
+                };
+
+            let transient = !output.status.success()
+                || status_code == 429
+                || (500..=599).contains(&status_code)
+                || status_code == 0;
+
+            if transient {
+                if attempt >= MAX_ATTEMPTS {
+                    eprintln!(
+                        "azure editor: giving up after {attempt} attempts (last HTTP {status_code}); treating as empty reply"
+                    );
+                    return Ok(String::new());
+                }
+                // Honor Azure's Retry-After (seconds) on a 429/throttle; otherwise
+                // exponential backoff in seconds. Capped at 90s so one call can ride
+                // out a full per-minute (TPM/RPM) window without a pathological wait.
+                let exp = 1u64 << (attempt - 1); // 1, 2, 4, 8, 16, 32, 64
+                let wait = retry_after_secs.filter(|&r| r > 0).unwrap_or(exp).min(90);
+                std::thread::sleep(Duration::from_secs(wait));
+                continue;
+            }
+
+            let json: serde_json::Value = match serde_json::from_str(body_part.trim()) {
+                Ok(v) => v,
+                Err(_) => {
+                    eprintln!("azure editor: unparseable body (HTTP {status_code}); empty reply");
+                    return Ok(String::new());
+                }
+            };
+            if let Some(err_obj) = json.get("error") {
+                eprintln!("azure editor: API error (HTTP {status_code}): {err_obj}; empty reply");
+                return Ok(String::new());
+            }
+            let content = json["choices"][0]["message"]["content"]
+                .as_str()
+                .unwrap_or("");
+            return Ok(content.to_owned());
+        }
+    }
+}
+
 impl EditorModel for AzureOpenAiEditor {
     /// Send `prompt` to the Azure OpenAI deployment and return the raw model output.
     ///

@@ -82,6 +82,7 @@ pub struct RunConfig {
 pub fn run_benchmark(
     cfg: &RunConfig,
     editor: &dyn EditorModel,
+    agentic: Option<(&crate::azure_editor::AzureOpenAiEditor, u32)>,
     out_dir: &Path,
 ) -> Result<Report, BenchError> {
     // -----------------------------------------------------------------------
@@ -137,6 +138,12 @@ pub fn run_benchmark(
             cfg.seeds,
             cfg.test_timeout,
             editor,
+            agentic,
+            Some(
+                out_dir
+                    .join("transcripts")
+                    .join(format!("{}__codedb.md", task.id)),
+            ),
             &task.task_text,
             &codedb.result.items,
         )?;
@@ -192,6 +199,12 @@ pub fn run_benchmark(
             cfg.seeds,
             cfg.test_timeout,
             editor,
+            agentic,
+            Some(
+                out_dir
+                    .join("transcripts")
+                    .join(format!("{}__baseline.md", task.id)),
+            ),
             &task.task_text,
             &bl.items,
         )?;
@@ -226,6 +239,12 @@ pub fn run_benchmark(
             cfg.seeds,
             cfg.test_timeout,
             editor,
+            agentic,
+            Some(
+                out_dir
+                    .join("transcripts")
+                    .join(format!("{}__baseline-fn.md", task.id)),
+            ),
             &task.task_text,
             &bl_fn.items,
         )?;
@@ -277,6 +296,8 @@ fn run_edit_stage(
     seeds: u32,
     timeout: Duration,
     editor: &dyn EditorModel,
+    agentic: Option<(&crate::azure_editor::AzureOpenAiEditor, u32)>,
+    audit: Option<std::path::PathBuf>,
     task_text: &str,
     items: &[SurfacedItem],
 ) -> Result<(bool, bool), BenchError> {
@@ -286,21 +307,37 @@ fn run_edit_stage(
     let mut any_timed_out = false;
 
     for _ in 0..seeds.max(1) {
-        let patch = editor.edit(&prompt)?;
-        // Auto-detect the edit format: a SEARCH/REPLACE response (e.g. from the
-        // Azure gpt-4o editor) is applied via the robust string-replace path; a
-        // unified-diff response (e.g. MockEditor) goes through `git apply`.
-        let sr = crate::azure_editor::parse_search_replace(&patch);
-        let outcome = if sr.is_empty() {
-            apply_and_test(repo, parent_sha, &patch, test_signal, timeout)?
-        } else {
-            crate::azure_editor::apply_search_replace_and_test(
+        let outcome = if let Some((azure, turns)) = agentic {
+            // Multi-step agentic loop: the model reads files, edits, sees test
+            // output, and revises over up to `turns` turns. Writes a per-arm
+            // turn-by-turn transcript to `audit` for after-the-fact inspection.
+            crate::agentic::run_agentic_edit(
                 repo,
                 parent_sha,
-                &sr,
-                test_signal,
+                task_text,
+                items,
+                azure,
+                turns,
                 timeout,
+                audit.as_deref(),
             )?
+        } else {
+            let patch = editor.edit(&prompt)?;
+            // Auto-detect the edit format: a SEARCH/REPLACE response (e.g. from the
+            // Azure gpt-4o editor) is applied via the robust string-replace path; a
+            // unified-diff response (e.g. MockEditor) goes through `git apply`.
+            let sr = crate::azure_editor::parse_search_replace(&patch);
+            if sr.is_empty() {
+                apply_and_test(repo, parent_sha, &patch, test_signal, timeout)?
+            } else {
+                crate::azure_editor::apply_search_replace_and_test(
+                    repo,
+                    parent_sha,
+                    &sr,
+                    test_signal,
+                    timeout,
+                )?
+            }
         };
         if outcome.passed {
             pass_count += 1;

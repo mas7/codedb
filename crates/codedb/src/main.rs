@@ -357,6 +357,10 @@ enum BenchCmd {
         /// `cargo test` timeout in seconds per seed.
         #[arg(long, default_value_t = 120)]
         test_timeout_secs: u64,
+        /// Max turns for the multi-step agentic editor (0 = single-shot).
+        /// Only effective with `--editor azure`.
+        #[arg(long, default_value_t = 0)]
+        agentic: u32,
     },
 }
 
@@ -590,6 +594,7 @@ fn main() -> anyhow::Result<()> {
                 out,
                 seeds,
                 test_timeout_secs,
+                agentic,
             } => {
                 // Parse --tasks: "all" → 10_000, otherwise parse as usize.
                 let max_tasks: usize = if tasks.eq_ignore_ascii_case("all") {
@@ -600,24 +605,6 @@ fn main() -> anyhow::Result<()> {
                     })?
                 };
 
-                // Resolve editor model.
-                let mock_editor;
-                let azure_editor;
-                let editor_dyn: &dyn codedb_bench::edit_stage::EditorModel = match editor.as_str() {
-                    "mock" => {
-                        mock_editor = MockEditor::returning("");
-                        &mock_editor
-                    }
-                    "azure" => {
-                        azure_editor = codedb_bench::azure_editor::AzureOpenAiEditor::from_env()
-                            .map_err(|e| anyhow::anyhow!("--editor azure: {e}"))?;
-                        &azure_editor
-                    }
-                    other => {
-                        anyhow::bail!("unknown --editor '{}' (supported: mock, azure)", other);
-                    }
-                };
-
                 let cfg = RunConfig {
                     repo: repo.clone(),
                     max_tasks,
@@ -626,8 +613,42 @@ fn main() -> anyhow::Result<()> {
                     test_timeout: Duration::from_secs(test_timeout_secs),
                 };
 
-                let report = run_benchmark(&cfg, editor_dyn, &out)
-                    .with_context(|| format!("bench run failed for repo {}", repo.display()))?;
+                // Resolve editor + run. `&azure_editor` is borrowed only inside the
+                // arm that initialises it (keeps the borrow checker happy); the
+                // agentic loop is engaged only for `--editor azure --agentic N`.
+                use codedb_bench::edit_stage::EditorModel as _;
+                let mock_editor;
+                let azure_editor;
+                let (report, editor_id) = match editor.as_str() {
+                    "mock" => {
+                        mock_editor = MockEditor::returning("");
+                        if agentic > 0 {
+                            eprintln!("note: --agentic is ignored for --editor mock");
+                        }
+                        let r =
+                            run_benchmark(&cfg, &mock_editor, None, &out).with_context(|| {
+                                format!("bench run failed for repo {}", repo.display())
+                            })?;
+                        (r, mock_editor.id())
+                    }
+                    "azure" => {
+                        azure_editor = codedb_bench::azure_editor::AzureOpenAiEditor::from_env()
+                            .map_err(|e| anyhow::anyhow!("--editor azure: {e}"))?;
+                        let ag = if agentic > 0 {
+                            Some((&azure_editor, agentic))
+                        } else {
+                            None
+                        };
+                        let r =
+                            run_benchmark(&cfg, &azure_editor, ag, &out).with_context(|| {
+                                format!("bench run failed for repo {}", repo.display())
+                            })?;
+                        (r, azure_editor.id())
+                    }
+                    other => {
+                        anyhow::bail!("unknown --editor '{}' (supported: mock, azure)", other);
+                    }
+                };
 
                 // Print run pins.
                 let head = repo_head_sha(&repo);
@@ -638,7 +659,7 @@ fn main() -> anyhow::Result<()> {
                 println!("budget:     {budget}");
                 println!("max_tasks:  {max_tasks}");
                 println!("seeds:      {seeds}");
-                println!("editor:     {}", editor_dyn.id());
+                println!("editor:     {editor_id}");
                 println!();
 
                 // Print the table.

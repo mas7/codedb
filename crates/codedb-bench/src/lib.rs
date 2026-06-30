@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+pub mod agentic;
 pub mod azure_editor;
 pub mod baseline;
 pub mod codedb_arm;

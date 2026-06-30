@@ -165,7 +165,7 @@ fn smoke_report_files_written_and_three_arms() {
     let out_dir = dir.path().join("bench-out");
     let editor = MockEditor::returning(""); // empty patch → git apply fails fast
 
-    let report = run_benchmark(&make_run_cfg(&repo), &editor, &out_dir)
+    let report = run_benchmark(&make_run_cfg(&repo), &editor, None, &out_dir)
         .expect("run_benchmark must succeed on synthetic repo");
 
     // -- Files written -------------------------------------------------------
@@ -235,8 +235,8 @@ fn reproducibility_byte_identical_report_json() {
 
     let cfg = make_run_cfg(&repo);
 
-    run_benchmark(&cfg, &editor, &out1).expect("first run_benchmark");
-    run_benchmark(&cfg, &editor, &out2).expect("second run_benchmark");
+    run_benchmark(&cfg, &editor, None, &out1).expect("first run_benchmark");
+    run_benchmark(&cfg, &editor, None, &out2).expect("second run_benchmark");
 
     let json1 = std::fs::read(out1.join("report.json")).expect("read out1/report.json");
     let json2 = std::fs::read(out2.join("report.json")).expect("read out2/report.json");
