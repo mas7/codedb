@@ -14,6 +14,13 @@ use crate::snapshot::build_parent_snapshot;
 use crate::tokens::count_tokens;
 use crate::types::{ContextResult, ReplayTask, SurfacedItem};
 
+/// Maximum number of content-grep-derived seed symbols fed to the CodeDB arm.
+///
+/// Matches the context seeder's own `MAX_SEEDS` cap so the seeder never has to
+/// truncate; grep hits arrive in rank order (match-count desc), so the most
+/// relevant symbols seed first.
+const GREP_SEED_MAX: usize = 24;
+
 // ---------------------------------------------------------------------------
 // Public types
 // ---------------------------------------------------------------------------
@@ -59,11 +66,20 @@ pub fn codedb_arm(
     // Build the parent snapshot (extract + resolve + index).
     let snap = build_parent_snapshot(repo, parent_sha)?;
 
+    // Seed the CodeDB arm from the SAME content-grep the baselines use, mapped to
+    // enclosing symbols. Without this, CodeDB's lexical seeder only matches task
+    // terms against symbol NAMES, so a task whose text names a concept (not a
+    // symbol) seeds nothing and surfaces nothing — while the baselines' content
+    // grep always finds a hit. Feeding these through `explicit_symbols` levels the
+    // doorway; CodeDB's structural expansion then runs from the same start.
+    let explicit_symbols =
+        crate::baseline::grep_seed_symbols(repo, parent_sha, &task.task_text, &snap, GREP_SEED_MAX)?;
+
     // Run context_for_task.
     let req = TaskRequest {
         text: task.task_text.clone(),
         cursor: None,
-        explicit_symbols: vec![],
+        explicit_symbols,
         token_budget: budget,
         confidence_floor: Confidence::Probable,
         memory_budget: None,

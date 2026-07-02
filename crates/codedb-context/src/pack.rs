@@ -9,10 +9,10 @@
 //! | signatures | 20 %     | Signatures of ranked neighbours |
 //! | free       | ~30 %    | Remaining budget for best-score fill |
 //!
-//! Seeds always get at least a `Signature` slot.  A seed's signature is its
-//! irreducible minimum cost, so `used ≤ budget` is relaxed for seeds: when a
-//! seed is downgraded to `Signature` its TRUE `est_tokens` are always charged
-//! (never clamped), and `truncated` is set to signal the overrun to callers.
+//! Full bodies are rationed to the seeds/tests reserves; the remaining budget is
+//! spent on `Signature`s (breadth), because recall needs a symbol's FILE present,
+//! not its whole body.  `used ≤ budget` is a HARD invariant: a seed that cannot
+//! fit even as a `Signature` is dropped and `truncated` is set.
 
 use std::collections::{HashMap, HashSet};
 
@@ -204,22 +204,24 @@ pub fn pack(
             .map(|s| (s.score, s.why.clone()))
             .unwrap_or((seed.strength, vec![]));
 
-        // Decide mode and cost, honouring both seeds reserve and total budget.
-        // C1: when downgraded to Signature, charge the TRUE est_sig (not clamped);
-        // the seed's signature is its irreducible minimum — used may exceed budget here.
+        // Decide mode and cost under a HARD budget: full body if it fits the
+        // seeds reserve; else a Signature if it fits the budget; else drop the
+        // seed (respecting the budget exactly as the baselines do). With many
+        // grep-derived seeds this prevents the old unconditional-signature overrun.
         let (mode, cost, item_text) =
             if seeds_used + est_full <= seeds_budget && total_used + est_full <= budget {
                 (SliceMode::FullBody, est_full, None)
-            } else {
-                // Downgrade to Signature; charge true cost even if it exceeds budget.
+            } else if total_used + est_sig <= budget {
                 seed_downgraded = true;
                 (SliceMode::Signature, est_sig, Some(sym.signature.clone()))
+            } else {
+                // Even the signature does not fit — drop to respect the budget.
+                seed_downgraded = true;
+                continue;
             };
 
         seeds_used += cost;
         total_used += cost;
-        // Note: total_used may exceed budget here (irreducible seed signature).
-        // Steps 2-4 still enforce the budget strictly.
 
         included.insert(sym_id);
         items.push(PackedItem {
@@ -375,9 +377,11 @@ pub fn pack(
             .map(|f| f.path.clone())
             .unwrap_or_default();
 
-        let (mode, cost, item_text) = if total_used + est_full <= free_fill_ceil {
-            (SliceMode::FullBody, est_full, None)
-        } else if total_used + est_sig <= free_fill_ceil {
+        // Breadth over depth: free-fill emits SIGNATURES so the remaining budget
+        // surfaces as many distinct neighbour FILES as possible (recall needs the
+        // file present, not its full body) instead of a few more full bodies.
+        let _ = est_full;
+        let (mode, cost, item_text) = if total_used + est_sig <= free_fill_ceil {
             (SliceMode::Signature, est_sig, Some(sym.signature.clone()))
         } else {
             continue;

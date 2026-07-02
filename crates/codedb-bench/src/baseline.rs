@@ -567,6 +567,72 @@ pub fn baseline_fn(
 }
 
 // ---------------------------------------------------------------------------
+// Shared content-grep seeding (used by the CodeDB arm)
+// ---------------------------------------------------------------------------
+
+/// Map the task's content-grep hits to the innermost enclosing symbol
+/// `name_path`s, so the CodeDB arm can **seed** from the same entry points the
+/// baselines read from.
+///
+/// This levels the retrieval doorway: the baselines grep the task terms against
+/// file *content* and read the hits, while CodeDB's lexical seeder only matched
+/// terms against symbol *names* — so on any task whose text names a concept
+/// rather than a symbol, CodeDB seeded nothing and surfaced nothing. Feeding
+/// these grep-derived symbols through the existing `explicit_symbols` door lets
+/// CodeDB's structural expansion run from the same start the baselines get; the
+/// comparison then isolates whether structure adds value over plain grep+read.
+///
+/// Returns deduped `name_path`s in grep-rank order (match-count desc, path asc,
+/// then match-line order within a file), capped at `max`.
+///
+/// # Errors
+///
+/// Returns [`BenchError`] for git subprocess or UTF-8 failures.
+pub(crate) fn grep_seed_symbols(
+    repo: &Path,
+    parent: &str,
+    task_text: &str,
+    snap: &ParentSnapshot,
+    max: usize,
+) -> Result<Vec<String>, BenchError> {
+    let terms = extract_identifiers(task_text);
+    let hits = grep_rank(repo, parent, &terms, true)?;
+    let ranked = rank_files(hits);
+
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut file_cache: HashMap<String, Vec<u8>> = HashMap::new();
+
+    'outer: for (file, file_hits) in ranked {
+        for lineno in &file_hits.match_lines {
+            if !file_cache.contains_key(&file) {
+                match git_show_bytes(repo, parent, &file) {
+                    Ok(b) => {
+                        file_cache.insert(file.clone(), b);
+                    }
+                    Err(_) => break, // file gone at parent — skip its lines
+                }
+            }
+            let Some(bytes) = file_cache.get(&file) else {
+                break;
+            };
+            let line_starts = build_line_starts(bytes);
+            let byte = line_to_byte(&line_starts, *lineno);
+            if let Some(hit) = symbol_at(&snap.ix, &file, byte).items.into_iter().next() {
+                if seen.insert(hit.name_path.clone()) {
+                    out.push(hit.name_path);
+                    if out.len() >= max {
+                        break 'outer;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -680,6 +746,44 @@ mod tests {
         let snap = build_parent_snapshot(&repo, &parent_sha).expect("build_parent_snapshot");
 
         (dir, repo, parent_sha, snap)
+    }
+
+    // -----------------------------------------------------------------------
+    // Test: grep_seed_symbols maps a content-grep hit to the enclosing symbol
+    // -----------------------------------------------------------------------
+
+    /// A task whose text names a concept present in a file's CONTENT (but here
+    /// also as a symbol) must yield the enclosing symbol as a seed — this is the
+    /// doorway CodeDB was missing (its lexical seeder only matched symbol names).
+    #[test]
+    fn grep_seed_symbols_maps_hit_to_enclosing_symbol() {
+        let (_dir, repo, parent_sha, snap) = setup_repo();
+
+        // "authenticate" appears in src/auth.rs (both in the doc comment and the
+        // fn name); grep-seeding must surface the enclosing `authenticate_user`.
+        let seeds = grep_seed_symbols(&repo, &parent_sha, "authenticate the user", &snap, 24)
+            .expect("grep_seed_symbols must not error");
+
+        assert!(
+            seeds.iter().any(|s| s.ends_with("authenticate_user")),
+            "expected a seed ending in authenticate_user; got {seeds:?}"
+        );
+    }
+
+    /// A task whose text matches nothing in file content yields no seeds (and no
+    /// error) — the honest empty case.
+    #[test]
+    fn grep_seed_symbols_empty_on_no_match() {
+        let (_dir, repo, parent_sha, snap) = setup_repo();
+        let seeds = grep_seed_symbols(
+            &repo,
+            &parent_sha,
+            "xyzzy_absolutely_no_match_possible_zzz",
+            &snap,
+            24,
+        )
+        .expect("grep_seed_symbols must not error on no matches");
+        assert!(seeds.is_empty(), "no seeds expected; got {seeds:?}");
     }
 
     // -----------------------------------------------------------------------
