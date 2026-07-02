@@ -113,9 +113,41 @@ pub fn upstream_status(kind: ChangeKind) -> ContractStatus {
     }
 }
 
+use codedb_query::index::Indexes;
+use codedb_resolve::{EdgeKind, Endpoint};
+
+/// Return the first `TestsCovers` test symbol covering `sym`, with its name path.
+///
+/// Scans the pre-sorted inbound adjacency (`edges_in`) for a `TestsCovers` edge
+/// whose source endpoint is the covering test symbol. Because adjacency is sorted
+/// `(kind, Reverse(confidence), edge_id)`, the first match is the
+/// highest-confidence deterministic guard.
+#[must_use]
+pub fn guard_test_for(ix: &Indexes, sym: Hash) -> Option<(Hash, String)> {
+    let in_edges = ix.edges_in.get(&sym)?;
+    for er in in_edges {
+        if er.kind != EdgeKind::TestsCovers {
+            continue;
+        }
+        if let Endpoint::Symbol(test) = er.other {
+            return Some((test, name_of(ix, test)));
+        }
+    }
+    None
+}
+
+/// Fully-qualified name of a symbol id, or empty string if absent.
+fn name_of(ix: &Indexes, id: Hash) -> String {
+    ix.symbols
+        .get(&id)
+        .map(|s| s.name_path.clone())
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use codedb_query::index::Indexes;
     use codedb_resolve::Confidence;
     use codedb_store::Hash;
 
@@ -155,15 +187,119 @@ mod tests {
             guard_test_name_path: None,
         };
         let json = serde_json::to_string(&c).expect("serialize");
-        assert!(!json.contains("guard_test"), "guard_test=None must be absent; got {json}");
+        assert!(
+            !json.contains("guard_test"),
+            "guard_test=None must be absent; got {json}"
+        );
     }
 
     #[test]
     fn upstream_status_maps_change_kind() {
-        assert_eq!(upstream_status(ChangeKind::BodyModified), ContractStatus::Preserved);
-        assert_eq!(upstream_status(ChangeKind::Added), ContractStatus::Preserved);
-        assert_eq!(upstream_status(ChangeKind::SignatureModified), ContractStatus::Renegotiated);
-        assert_eq!(upstream_status(ChangeKind::Removed), ContractStatus::Renegotiated);
-        assert_eq!(upstream_status(ChangeKind::Moved), ContractStatus::Renegotiated);
+        assert_eq!(
+            upstream_status(ChangeKind::BodyModified),
+            ContractStatus::Preserved
+        );
+        assert_eq!(
+            upstream_status(ChangeKind::Added),
+            ContractStatus::Preserved
+        );
+        assert_eq!(
+            upstream_status(ChangeKind::SignatureModified),
+            ContractStatus::Renegotiated
+        );
+        assert_eq!(
+            upstream_status(ChangeKind::Removed),
+            ContractStatus::Renegotiated
+        );
+        assert_eq!(
+            upstream_status(ChangeKind::Moved),
+            ContractStatus::Renegotiated
+        );
+    }
+
+    /// Fixture: `connect` (leaf), `disconnect` (relies on connect), `orphan` (uncalled),
+    /// and `#[test] fn t()` that covers `disconnect` (⇒ TestsCovers t→disconnect, and
+    /// transitively t→connect at depth 2). Mirrors the proven `expand.rs`/`derived_edges`
+    /// pattern (bare free-function calls yield `Calls` edges).
+    fn build_fixture() -> (tempfile::TempDir, codedb_store::ObjectStore, Hash) {
+        use codedb_extract::extract_commit;
+        use codedb_resolve::{resolve_snapshot, ResolveOpts};
+        use codedb_store::{read_current, ObjectStore};
+        use std::process::Command;
+        let git = |repo: &std::path::Path, args: &[&str]| {
+            assert!(Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(args)
+                .status()
+                .expect("git")
+                .success());
+        };
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        let store = tmp.path().join("store");
+        std::fs::create_dir_all(repo.join("src")).expect("mkdir");
+        std::fs::write(
+            repo.join("src/lib.rs"),
+            b"pub fn connect() {}\n\
+              pub fn disconnect() { connect(); }\n\
+              pub fn orphan() {}\n\
+              #[cfg(test)]\nmod tests {\n use super::*;\n #[test]\n fn t() { disconnect(); }\n}\n",
+        )
+        .expect("write");
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "user.email", "t@e.com"]);
+        git(&repo, &["config", "user.name", "T"]);
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "init"]);
+        extract_commit(&repo, "HEAD", &store).expect("extract");
+        resolve_snapshot(
+            &store,
+            ResolveOpts {
+                strict: false,
+                test_depth: 2,
+            },
+        )
+        .expect("resolve");
+        let root = read_current(&store).expect("read_current");
+        let os = ObjectStore::open(&store).expect("open");
+        (tmp, os, root)
+    }
+
+    #[test]
+    fn guard_test_for_finds_covering_test_of_disconnect() {
+        let (_tmp, os, root) = build_fixture();
+        let ix = Indexes::build(&os, root).expect("build");
+        let disconnect = *ix
+            .by_name
+            .get("disconnect")
+            .and_then(|v| v.first())
+            .expect("disconnect id");
+        let guard = guard_test_for(&ix, disconnect);
+        assert!(
+            guard.is_some(),
+            "disconnect must be guarded by test `t` via TestsCovers"
+        );
+        let (_test_id, name) = guard.unwrap();
+        assert!(
+            name.contains("::t") || name.ends_with('t'),
+            "guard name_path was {name}"
+        );
+    }
+
+    #[test]
+    fn guard_test_for_unguarded_symbol_is_none() {
+        let (_tmp, os, root) = build_fixture();
+        let ix = Indexes::build(&os, root).expect("build");
+        // `orphan` is called by nothing and covered by no test → no TestsCovers into it.
+        let orphan = *ix
+            .by_name
+            .get("orphan")
+            .and_then(|v| v.first())
+            .expect("orphan id");
+        assert!(
+            guard_test_for(&ix, orphan).is_none(),
+            "orphan should be unguarded"
+        );
     }
 }
