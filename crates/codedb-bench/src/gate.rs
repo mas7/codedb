@@ -48,6 +48,10 @@ pub struct DecisionThresholds {
     /// Minimum fraction of Medium+Large tasks where a structural connection was surfaced.
     /// Default: 0.20.
     pub connection_frac_min: f32,
+    /// Minimum fraction of Medium+Large codedb tasks whose served frontier must
+    /// surface blast-radius the baseline missed (P1 kill-metric floor).
+    /// Default: 0.20.
+    pub frontier_surface_frac_min: f32,
 }
 
 impl Default for DecisionThresholds {
@@ -56,6 +60,7 @@ impl Default for DecisionThresholds {
             recall_lift_min: 1.30,
             token_ratio_max: 0.50,
             connection_frac_min: 0.20,
+            frontier_surface_frac_min: 0.20,
         }
     }
 }
@@ -488,16 +493,56 @@ pub fn evaluate(c: &GateConfig, r: &Report) -> GateDecision {
     ));
 
     // -----------------------------------------------------------------------
+    // 4b. Frontier blast-coverage (Medium + Large codedb tasks only)
+    // -----------------------------------------------------------------------
+    let frontier_surfaced_count = r
+        .per_task
+        .iter()
+        .filter(|rec| {
+            rec.arm == "codedb"
+                && (rec.bucket == SizeBucket::Medium || rec.bucket == SizeBucket::Large)
+                && rec.frontier_surfaced
+        })
+        .count();
+    // Same denominator as connection_frac: distinct M+L task_ids across ANY arm.
+    let frontier_ml_task_ids: BTreeSet<&str> = r
+        .per_task
+        .iter()
+        .filter(|rec| rec.bucket == SizeBucket::Medium || rec.bucket == SizeBucket::Large)
+        .map(|rec| rec.task_id.as_str())
+        .collect();
+    let frontier_ml_count = frontier_ml_task_ids.len();
+    let frontier_frac = if frontier_ml_count == 0 {
+        0.0_f32
+    } else {
+        frontier_surfaced_count as f32 / frontier_ml_count as f32
+    };
+    let frontier_pass = frontier_frac >= c.thresholds.frontier_surface_frac_min;
+
+    reasons.push(format!(
+        "{}: frontier_frac={:.4} ({frontier_surfaced_count}/{frontier_ml_count} \
+         distinct M+L tasks), min={:.2}",
+        if frontier_pass { "PASS" } else { "FAIL" },
+        frontier_frac,
+        c.thresholds.frontier_surface_frac_min,
+    ));
+
+    // -----------------------------------------------------------------------
     // Decision precedence
     // -----------------------------------------------------------------------
-    let outcome =
-        if recall_pass && token_pass && connection_pass && correctness_pass && medium_large_hold {
-            Outcome::Pass
-        } else if recall_fail_hard || token_fail_hard || cheap_wrong {
-            Outcome::Fail
-        } else {
-            Outcome::Inconclusive
-        };
+    let outcome = if recall_pass
+        && token_pass
+        && connection_pass
+        && frontier_pass
+        && correctness_pass
+        && medium_large_hold
+    {
+        Outcome::Pass
+    } else if recall_fail_hard || token_fail_hard || cheap_wrong {
+        Outcome::Fail
+    } else {
+        Outcome::Inconclusive
+    };
 
     GateDecision { outcome, reasons }
 }
@@ -650,13 +695,14 @@ mod tests {
             ],
         );
 
-        // per_task: 4 M+L tasks (2 codedb connected, 2 not) → frac = 2/4 = 0.5.
+        // per_task: 4 M+L tasks (2 codedb connected+frontier, 2 not) → both
+        // connection_frac and frontier_frac = 2/4 = 0.5.
         let per_task = vec![
-            make_per_task("m1", "codedb", SizeBucket::Medium, true, false),
+            make_per_task("m1", "codedb", SizeBucket::Medium, true, true),
             make_per_task("m2", "codedb", SizeBucket::Medium, false, false),
             make_per_task("m1", "baseline", SizeBucket::Medium, false, false),
             make_per_task("m2", "baseline", SizeBucket::Medium, false, false),
-            make_per_task("l1", "codedb", SizeBucket::Large, true, false),
+            make_per_task("l1", "codedb", SizeBucket::Large, true, true),
             make_per_task("l2", "codedb", SizeBucket::Large, false, false),
             make_per_task("l1", "baseline", SizeBucket::Large, false, false),
             make_per_task("l2", "baseline", SizeBucket::Large, false, false),
@@ -1147,5 +1193,38 @@ mod tests {
 
         let h_after = config_hash(&modified).to_string();
         assert_ne!(h_before, h_after, "changing the seed must change the hash");
+    }
+
+    #[test]
+    fn config_hash_changes_on_frontier_threshold_change() {
+        let config = base_config();
+        let h_before = config_hash(&config).to_string();
+
+        let mut modified = config;
+        modified.thresholds.frontier_surface_frac_min = 0.50; // was 0.20
+
+        let h_after = config_hash(&modified).to_string();
+        assert_ne!(
+            h_before, h_after,
+            "changing the frontier threshold must change the config hash"
+        );
+    }
+
+    #[test]
+    fn frontier_frac_below_threshold_is_not_pass() {
+        // Start from the all-criteria-pass fixture, then zero out every frontier
+        // surfacing → frontier_frac = 0 < 0.20 → must NOT Pass.
+        let config = base_config();
+        let mut report = passing_report(10);
+        for rec in &mut report.per_task {
+            rec.frontier_surfaced = false;
+        }
+        let decision = evaluate(&config, &report);
+        assert_ne!(
+            decision.outcome,
+            Outcome::Pass,
+            "zero frontier coverage cannot Pass; reasons: {:?}",
+            decision.reasons
+        );
     }
 }
