@@ -273,7 +273,10 @@ mod tests {
         assert_eq!(back.depth, item.depth);
         assert_eq!(back.min_confidence, item.min_confidence);
         assert_eq!(back.why.len(), 1);
-        assert!(json.contains("\"Upstream\""), "direction tag must serialize");
+        assert!(
+            json.contains("\"Upstream\""),
+            "direction tag must serialize"
+        );
     }
 
     use codedb_extract::extract_commit;
@@ -428,6 +431,73 @@ mod tests {
         assert!(
             front.items.iter().all(|fi| fi.symbol != seed_id),
             "no frontier item may be the seed itself"
+        );
+    }
+
+    #[test]
+    fn frontier_is_byte_deterministic_across_calls() {
+        let (_tmp, os, root) = build_two_file_fixture();
+        let ix = Indexes::build(&os, root).expect("build indexes");
+        let seed = seed_for(&ix, "target");
+
+        let a = frontier(
+            &ix,
+            std::slice::from_ref(&seed),
+            FRONTIER_MAX_DEPTH,
+            FRONTIER_MAX_ITEMS,
+            Confidence::Probable,
+        );
+        let b = frontier(
+            &ix,
+            &[seed],
+            FRONTIER_MAX_DEPTH,
+            FRONTIER_MAX_ITEMS,
+            Confidence::Probable,
+        );
+
+        let ja = serde_json::to_string(&a.items).expect("serialize a");
+        let jb = serde_json::to_string(&b.items).expect("serialize b");
+        assert_eq!(
+            ja, jb,
+            "frontier item ordering + content must be byte-identical"
+        );
+    }
+
+    #[test]
+    fn each_symbol_appears_at_most_once_per_direction() {
+        let (_tmp, os, root) = build_two_file_fixture();
+        let ix = Indexes::build(&os, root).expect("build indexes");
+        let seed = seed_for(&ix, "target");
+        let front = frontier(
+            &ix,
+            &[seed],
+            FRONTIER_MAX_DEPTH,
+            FRONTIER_MAX_ITEMS,
+            Confidence::Probable,
+        );
+
+        let mut seen: std::collections::HashSet<(Hash, u8)> = std::collections::HashSet::new();
+        for fi in &front.items {
+            let key = (fi.symbol, dir_ord(fi.direction));
+            assert!(
+                seen.insert(key),
+                "duplicate (symbol,direction) in frontier: {}",
+                fi.name_path
+            );
+        }
+    }
+
+    #[test]
+    fn cap_of_zero_yields_empty_and_truncated() {
+        let (_tmp, os, root) = build_two_file_fixture();
+        let ix = Indexes::build(&os, root).expect("build indexes");
+        let seed = seed_for(&ix, "target");
+        // Cap 0 with a fixture that has >=1 reachable Probable+ neighbour must truncate.
+        let front = frontier(&ix, &[seed], FRONTIER_MAX_DEPTH, 0, Confidence::Probable);
+        assert!(front.items.is_empty(), "cap 0 admits no items");
+        assert!(
+            front.truncated,
+            "cap 0 with reachable neighbours must set truncated"
         );
     }
 }
