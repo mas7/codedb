@@ -18,6 +18,9 @@ pub enum FactKind {
     RefOccurrence = 6,
     /// A change fact: immutable provenance for one commit/edit (v3 why-memory).
     Change = 7,
+    /// A belief: an anchored, tiered, freshness-tracked claim about the codebase
+    /// (inner-loop belief memory). Payload is a `codedb_memory::belief::Belief`.
+    Belief = 8,
 }
 
 impl FactKind {
@@ -32,6 +35,7 @@ impl FactKind {
             5 => Some(Self::Edge),
             6 => Some(Self::RefOccurrence),
             7 => Some(Self::Change),
+            8 => Some(Self::Belief),
             _ => None,
         }
     }
@@ -60,12 +64,14 @@ mod tests {
             FactKind::Edge,
             FactKind::RefOccurrence,
             FactKind::Change,
+            FactKind::Belief,
         ] {
             let n = k as u8;
             assert_eq!(FactKind::from_u8(n), Some(k));
         }
+        assert_eq!(FactKind::from_u8(8), Some(FactKind::Belief));
+        assert_eq!(FactKind::Belief as u8, 8);
         assert_eq!(FactKind::from_u8(7), Some(FactKind::Change));
-        assert_eq!(FactKind::Change as u8, 7);
         assert_eq!(FactKind::from_u8(0), None);
         assert_eq!(FactKind::from_u8(99), None);
     }
