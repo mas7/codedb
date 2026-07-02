@@ -6,6 +6,7 @@ pub mod advisory;
 pub mod beliefs;
 pub mod context;
 pub mod expand;
+pub mod frontier;
 pub mod pack;
 pub mod packet;
 pub mod rank;
