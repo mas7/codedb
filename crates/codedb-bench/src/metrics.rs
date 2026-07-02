@@ -6,6 +6,7 @@
 
 use std::collections::BTreeSet;
 
+use codedb_context::contracts::{ContractStatus, EdgeContract, FrontierDir, Tier};
 use codedb_context::packet::ContextPacket;
 use codedb_resolve::EdgeKind;
 use codedb_store::Hash;
@@ -217,6 +218,104 @@ pub fn frontier_surfaced(
         .frontier
         .iter()
         .any(|fi| gt_files.contains(&fi.file) && !baseline_read_files.contains(&fi.file))
+}
+
+// ---------------------------------------------------------------------------
+// FrontierScore + score_frontier
+// ---------------------------------------------------------------------------
+
+/// Frontier-correctness tally scored against a per-guard-test pass/fail oracle.
+///
+/// Only **upstream, T1** contracts are scored: their guard test (covering the
+/// relier) is the machine-checkable oracle of whether the reliance held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrontierScore {
+    /// Preserved contracts whose guard test PASSED at child (correct firewalls).
+    pub preserved_safe: u32,
+    /// Preserved contracts whose guard test FAILED at child (silent-regression errors).
+    pub preserved_violations: u32,
+    /// Renegotiated contracts whose guard test FAILED at child (correct catches).
+    pub renegotiated_caught: u32,
+    /// Total upstream-T1 contracts whose guard test actually FAILED at child.
+    pub actual_breaks: u32,
+}
+
+impl FrontierScore {
+    /// Fraction of scored Preserved contracts that were actually safe.
+    ///
+    /// `1.0` when there are no Preserved contracts (vacuous). Below `1.0` means a
+    /// served firewall actually broke — the fail-closed gate failure.
+    #[must_use]
+    pub fn preserved_precision(&self) -> f32 {
+        let denom = self.preserved_safe + self.preserved_violations;
+        if denom == 0 {
+            1.0
+        } else {
+            self.preserved_safe as f32 / denom as f32
+        }
+    }
+
+    /// Fraction of actual breaks that were served as Renegotiated.
+    ///
+    /// `1.0` when nothing actually broke (vacuous).
+    #[must_use]
+    pub fn renegotiated_recall(&self) -> f32 {
+        if self.actual_breaks == 0 {
+            1.0
+        } else {
+            self.renegotiated_caught as f32 / self.actual_breaks as f32
+        }
+    }
+}
+
+/// Score a served frontier against a guard-test oracle `passed(test_hash) -> Option<bool>`.
+///
+/// `Some(true)` = the guard test passed at child, `Some(false)` = failed, `None` =
+/// no result (guard could not be run) — such contracts are skipped. Only
+/// `Upstream` + `Tier::T1` contracts with a runnable guard are counted.
+#[must_use]
+pub fn score_frontier(
+    contracts: &[EdgeContract],
+    passed: &dyn Fn(&Hash) -> Option<bool>,
+) -> FrontierScore {
+    let mut s = FrontierScore {
+        preserved_safe: 0,
+        preserved_violations: 0,
+        renegotiated_caught: 0,
+        actual_breaks: 0,
+    };
+    for c in contracts {
+        if c.direction != FrontierDir::Upstream || c.tier != Tier::T1 {
+            continue;
+        }
+        let guard = match &c.guard_test {
+            Some(g) => g,
+            None => continue,
+        };
+        let test_passed = match passed(guard) {
+            Some(p) => p,
+            None => continue,
+        };
+        let broke = !test_passed;
+        if broke {
+            s.actual_breaks += 1;
+        }
+        match c.status {
+            ContractStatus::Preserved => {
+                if broke {
+                    s.preserved_violations += 1;
+                } else {
+                    s.preserved_safe += 1;
+                }
+            }
+            ContractStatus::Renegotiated => {
+                if broke {
+                    s.renegotiated_caught += 1;
+                }
+            }
+        }
+    }
+    s
 }
 
 // ---------------------------------------------------------------------------
@@ -688,6 +787,68 @@ mod tests {
         // Baseline DID read a.rs → not a "missed" file → false.
         let baseline_read: BTreeSet<String> = ["src/a.rs".to_owned()].into_iter().collect();
         assert!(!frontier_surfaced(&packet, &gt, &baseline_read));
+    }
+
+    // -----------------------------------------------------------------------
+    // score_frontier
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn score_frontier_preserved_precision_and_recall() {
+        use codedb_context::contracts::{ContractStatus, EdgeContract, FrontierDir, Tier};
+        use codedb_store::Hash;
+        let mk = |relier: &[u8], status, guard: Option<&[u8]>| EdgeContract {
+            relier: Hash::of(relier),
+            relier_name_path: String::from_utf8_lossy(relier).into_owned(),
+            relied_on: Hash::of(b"X"),
+            relied_on_name_path: "X".into(),
+            edge_confidence: codedb_resolve::Confidence::Exact,
+            hops: 1,
+            direction: FrontierDir::Upstream,
+            status,
+            tier: if guard.is_some() { Tier::T1 } else { Tier::T0 },
+            guard_test: guard.map(Hash::of),
+            guard_test_name_path: guard.map(|g| String::from_utf8_lossy(g).into_owned()),
+        };
+        let contracts = vec![
+            mk(b"a", ContractStatus::Renegotiated, Some(b"ta")), // guard fails ⇒ correct catch
+            mk(b"b", ContractStatus::Preserved, Some(b"tb")),    // guard passes ⇒ safe firewall
+            mk(b"c", ContractStatus::Preserved, Some(b"tc")),    // guard FAILS ⇒ preserved violation!
+            mk(b"d", ContractStatus::Renegotiated, None),        // T0 ⇒ excluded from scoring
+        ];
+        let oracle = |t: &Hash| -> Option<bool> {
+            if *t == Hash::of(b"ta") {
+                Some(false)
+            } else if *t == Hash::of(b"tb") {
+                Some(true)
+            } else if *t == Hash::of(b"tc") {
+                Some(false)
+            } else {
+                None
+            }
+        };
+        let s = score_frontier(&contracts, &oracle);
+        assert_eq!(s.preserved_safe, 1); // b
+        assert_eq!(s.preserved_violations, 1); // c
+        assert_eq!(s.renegotiated_caught, 1); // a
+        assert_eq!(s.actual_breaks, 2); // a, c both broke
+        assert!((s.preserved_precision() - 0.5).abs() < 1e-6); // 1/(1+1)
+        assert!((s.renegotiated_recall() - 0.5).abs() < 1e-6); // 1/2
+    }
+
+    #[test]
+    fn score_frontier_empty_is_perfect_and_vacuous() {
+        let s = score_frontier(&[], &|_: &codedb_store::Hash| None);
+        assert_eq!(
+            s.preserved_precision(),
+            1.0,
+            "no preserved ⇒ precision vacuously 1.0"
+        );
+        assert_eq!(
+            s.renegotiated_recall(),
+            1.0,
+            "no breaks ⇒ recall vacuously 1.0"
+        );
     }
 
     // -----------------------------------------------------------------------
