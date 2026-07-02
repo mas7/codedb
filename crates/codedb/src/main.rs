@@ -156,6 +156,10 @@ enum Cmd {
         /// Serve beliefs from `<store>/beliefs` alongside the structural packet.
         #[arg(long)]
         beliefs: bool,
+        /// Print the blast-radius frontier (inbound callers + outbound deps) for
+        /// the seed symbol(s) as a readable report instead of the JSON packet.
+        #[arg(long)]
+        frontier: bool,
         /// Token sub-budget reserved for memory fragments (activates memory augmentation).
         /// If omitted and --no-memory is not set, falls back to the v1 path.
         #[arg(long)]
@@ -1299,6 +1303,7 @@ fn main() -> anyhow::Result<()> {
             min_confidence,
             no_memory,
             beliefs,
+            frontier,
             mem_budget,
             cc_k,
             now,
@@ -1333,7 +1338,7 @@ fn main() -> anyhow::Result<()> {
                 advisory_candidates: vec![],
                 memory_fragments: vec![],
                 reclaim_mem: false,
-                want_frontier: false,
+                want_frontier: frontier,
                 beliefs: vec![],
             };
 
@@ -1363,10 +1368,75 @@ fn main() -> anyhow::Result<()> {
                 }
             };
 
-            println!("{}", serde_json::to_string_pretty(&packet)?);
+            if frontier {
+                print!("{}", render_blast_radius(&packet));
+            } else {
+                println!("{}", serde_json::to_string_pretty(&packet)?);
+            }
         }
     }
     Ok(())
+}
+
+/// Render a [`ContextPacket`]'s blast-radius frontier as a human-readable report.
+///
+/// Prints Upstream first (who relies on the seed symbols — the blast direction:
+/// changing a seed can break these) then Downstream (what the seeds depend on),
+/// each line showing hop depth, the weakest edge confidence along the path, the
+/// symbol's name path and file, and the exact edge-kind chain from the seed.
+fn render_blast_radius(packet: &ContextPacket) -> String {
+    use codedb_context::frontier::FrontierDirection;
+    use std::fmt::Write as _;
+
+    let render = |out: &mut String, item: &codedb_context::frontier::FrontierItem| {
+        let chain: Vec<String> = item.why.iter().map(|s| format!("{:?}", s.kind)).collect();
+        let _ = writeln!(
+            out,
+            "    [d{} {:?}] {}  ({})  via {}",
+            item.depth,
+            item.min_confidence,
+            item.name_path,
+            item.file,
+            if chain.is_empty() {
+                "—".to_owned()
+            } else {
+                chain.join("→")
+            },
+        );
+    };
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "BLAST RADIUS  ({} frontier symbols)\n",
+        packet.frontier.len()
+    );
+    let _ = writeln!(
+        out,
+        "  UPSTREAM — who relies on the seed(s) (changing a seed can break these):"
+    );
+    let mut any_up = false;
+    for item in &packet.frontier {
+        if matches!(item.direction, FrontierDirection::Upstream) {
+            render(&mut out, item);
+            any_up = true;
+        }
+    }
+    if !any_up {
+        let _ = writeln!(out, "    (none)");
+    }
+    let _ = writeln!(out, "\n  DOWNSTREAM — what the seed(s) depend on:");
+    let mut any_down = false;
+    for item in &packet.frontier {
+        if matches!(item.direction, FrontierDirection::Downstream) {
+            render(&mut out, item);
+            any_down = true;
+        }
+    }
+    if !any_down {
+        let _ = writeln!(out, "    (none)");
+    }
+    out
 }
 
 /// Build the two commits of Storyline A (record ↔ sql_keys co-change).
