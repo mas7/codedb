@@ -23,6 +23,8 @@ use codedb_freshsim::{
     sim::{Edit, SimKnobs, SimStep},
 };
 use codedb_memory::{
+    belief_context::context_for_task_with_beliefs,
+    belief_log::load_beliefs,
     change_fact::{Constraint, Reason, SuiteStatus, Verification},
     change_graph::{build_change_graph, persist_change_graph},
     cochange::CoChangeBackend,
@@ -151,6 +153,9 @@ enum Cmd {
         /// Disable memory augmentation; output is byte-identical to the v1 baseline.
         #[arg(long)]
         no_memory: bool,
+        /// Serve beliefs from `<store>/beliefs` alongside the structural packet.
+        #[arg(long)]
+        beliefs: bool,
         /// Token sub-budget reserved for memory fragments (activates memory augmentation).
         /// If omitted and --no-memory is not set, falls back to the v1 path.
         #[arg(long)]
@@ -1294,6 +1299,7 @@ fn main() -> anyhow::Result<()> {
             budget,
             min_confidence,
             no_memory,
+            beliefs,
             mem_budget,
             cc_k,
             now,
@@ -1331,7 +1337,12 @@ fn main() -> anyhow::Result<()> {
                 beliefs: vec![],
             };
 
-            let packet = if no_memory {
+            let packet = if beliefs {
+                let loaded = load_beliefs(&os, &store)
+                    .with_context(|| format!("load beliefs from {}", store.display()))?;
+                context_for_task_with_beliefs(&os, root, &base_req, &loaded)
+                    .with_context(|| "context_for_task_with_beliefs failed")?
+            } else if no_memory {
                 context_for_task(&os, root, &base_req).with_context(|| "context_for_task failed")?
             } else {
                 // Default: 15% of token budget for memory; caller may override with --mem-budget.
