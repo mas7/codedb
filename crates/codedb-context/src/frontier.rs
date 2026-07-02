@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use codedb_resolve::Confidence;
 use codedb_store::Hash;
 
-use crate::packet::EdgeStep;
+use crate::packet::{EdgeStep, SeedTrace};
 
 /// Direction of a frontier item relative to the edit-site seeds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +50,188 @@ pub struct Frontier {
     pub truncated: bool,
 }
 
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use codedb_query::index::{EdgeRef, Indexes};
+use codedb_resolve::{EdgeKind, Endpoint};
+
+/// Maximum BFS depth from a seed (matches `expand::MAX_DEPTH`).
+pub const FRONTIER_MAX_DEPTH: u32 = 2;
+
+/// Global cap on total frontier items across both directions.
+pub const FRONTIER_MAX_ITEMS: usize = 200;
+
+/// Structural edge kinds that constitute a blast-radius dependency.
+///
+/// Containment/module edges (`Defines`, `ModuleContains`, `Imports`) are not
+/// blast-relevant and are excluded.
+fn is_blast_kind(kind: EdgeKind) -> bool {
+    matches!(
+        kind,
+        EdgeKind::Calls | EdgeKind::References | EdgeKind::ImplementsTrait | EdgeKind::TestsCovers
+    )
+}
+
+/// Stable ordering rank for a direction (Upstream — the blast direction — first).
+fn dir_ord(d: FrontierDirection) -> u8 {
+    match d {
+        FrontierDirection::Upstream => 0,
+        FrontierDirection::Downstream => 1,
+    }
+}
+
+/// BFS one direction over `adjacency`, appending resolved items to `out`.
+///
+/// `remaining` is the shared global item budget (decremented only for newly
+/// admitted symbols); when it hits zero, `truncated` is set and new symbols are
+/// suppressed. Seeds are never emitted as their own frontier items.
+#[allow(clippy::too_many_arguments)]
+fn walk(
+    ix: &Indexes,
+    seed_ids: &HashSet<Hash>,
+    adjacency: &HashMap<Hash, Vec<EdgeRef>>,
+    direction: FrontierDirection,
+    max_depth: u32,
+    floor: Confidence,
+    remaining: &mut usize,
+    truncated: &mut bool,
+    out: &mut Vec<FrontierItem>,
+) {
+    // best[symbol] = (depth, min_confidence, why) within THIS direction.
+    let mut best: HashMap<Hash, (u32, Confidence, Vec<EdgeStep>)> = HashMap::new();
+    let mut queue: VecDeque<(Hash, u32, Confidence, Vec<EdgeStep>)> = VecDeque::new();
+
+    // Deterministic seed enqueue order (HashSet iteration is unordered).
+    let mut seed_vec: Vec<Hash> = seed_ids.iter().copied().collect();
+    seed_vec.sort();
+    for sid in &seed_vec {
+        queue.push_back((*sid, 0, Confidence::Exact, Vec::new()));
+    }
+
+    while let Some((node, depth, path_conf, why)) = queue.pop_front() {
+        if depth >= max_depth {
+            continue;
+        }
+        let empty: Vec<EdgeRef> = Vec::new();
+        let edges = adjacency.get(&node).unwrap_or(&empty);
+        for er in edges {
+            if !is_blast_kind(er.kind) {
+                continue;
+            }
+            // Fail-closed: below floor or Unknown edges are not traversed.
+            if er.confidence == Confidence::Unknown || er.confidence < floor {
+                continue;
+            }
+            let neighbour = match &er.other {
+                Endpoint::Symbol(h) if ix.symbols.contains_key(h) => *h,
+                _ => continue,
+            };
+            if seed_ids.contains(&neighbour) {
+                continue;
+            }
+            let step_conf = path_conf.min(er.confidence);
+            let new_depth = depth + 1;
+            let mut next_why = why.clone();
+            next_why.push(EdgeStep {
+                from: node,
+                kind: er.kind,
+                confidence: er.confidence,
+            });
+
+            let improved = match best.get(&neighbour) {
+                None => true,
+                Some((d, c, _)) => new_depth < *d || (new_depth == *d && step_conf > *c),
+            };
+            if !improved {
+                continue;
+            }
+            if !best.contains_key(&neighbour) {
+                if *remaining == 0 {
+                    *truncated = true;
+                    continue;
+                }
+                *remaining -= 1;
+            }
+            best.insert(neighbour, (new_depth, step_conf, next_why.clone()));
+            queue.push_back((neighbour, new_depth, step_conf, next_why));
+        }
+    }
+
+    for (sym, (depth, min_confidence, why)) in best {
+        let sym_fact = ix.symbols.get(&sym);
+        let name_path = sym_fact.map(|s| s.name_path.clone()).unwrap_or_default();
+        let file = sym_fact
+            .and_then(|s| ix.files.get(&s.file))
+            .map(|f| f.path.clone())
+            .unwrap_or_default();
+        out.push(FrontierItem {
+            symbol: sym,
+            name_path,
+            file,
+            direction,
+            depth,
+            min_confidence,
+            why,
+        });
+    }
+}
+
+/// Deterministic total order: (direction, depth asc, confidence desc, name_path, symbol).
+fn sort_frontier(items: &mut [FrontierItem]) {
+    use std::cmp::Reverse;
+    items.sort_by(|a, b| {
+        (
+            dir_ord(a.direction),
+            a.depth,
+            Reverse(a.min_confidence),
+            a.name_path.as_str(),
+            a.symbol,
+        )
+            .cmp(&(
+                dir_ord(b.direction),
+                b.depth,
+                Reverse(b.min_confidence),
+                b.name_path.as_str(),
+                b.symbol,
+            ))
+    });
+}
+
+/// Compute the blast-radius frontier for `seeds`.
+///
+/// Walks `ix.edges_in` (Upstream — inbound callers, the blast direction) and
+/// `ix.edges_out` (Downstream — outbound deps), each up to `max_depth` hops over
+/// blast-relevant structural edges with confidence `>= floor`, capped globally at
+/// `max_items`.
+#[must_use]
+pub fn frontier(
+    ix: &Indexes,
+    seeds: &[SeedTrace],
+    max_depth: u32,
+    max_items: usize,
+    floor: Confidence,
+) -> Frontier {
+    let seed_ids: HashSet<Hash> = seeds.iter().map(|s| s.symbol).collect();
+    let mut remaining = max_items;
+    let mut truncated = false;
+    let mut items: Vec<FrontierItem> = Vec::new();
+
+    walk(
+        ix,
+        &seed_ids,
+        &ix.edges_in,
+        FrontierDirection::Upstream,
+        max_depth,
+        floor,
+        &mut remaining,
+        &mut truncated,
+        &mut items,
+    );
+
+    sort_frontier(&mut items);
+    Frontier { items, truncated }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -80,5 +262,110 @@ mod tests {
         assert_eq!(back.min_confidence, item.min_confidence);
         assert_eq!(back.why.len(), 1);
         assert!(json.contains("\"Upstream\""), "direction tag must serialize");
+    }
+
+    use codedb_extract::extract_commit;
+    use codedb_query::index::Indexes;
+    use codedb_resolve::{resolve_snapshot, ResolveOpts};
+    use codedb_store::{read_current, ObjectStore};
+    use std::process::Command;
+
+    use crate::packet::SeedSource;
+
+    fn git(repo: &std::path::Path, args: &[&str]) {
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(args)
+                .status()
+                .expect("git")
+                .success(),
+            "git {args:?} failed"
+        );
+    }
+
+    /// `src/a.rs::caller` calls `src/b.rs::target` (Exact cross-file Calls edge).
+    fn build_two_file_fixture() -> (tempfile::TempDir, ObjectStore, Hash) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        let store = tmp.path().join("store");
+        std::fs::create_dir_all(repo.join("src")).expect("mkdir src");
+        std::fs::write(
+            repo.join("src/a.rs"),
+            b"use crate::b::target;\npub fn caller(){ target(); }\n",
+        )
+        .expect("write a.rs");
+        std::fs::write(repo.join("src/b.rs"), b"pub fn target(){}\n").expect("write b.rs");
+        std::fs::write(repo.join("src/lib.rs"), b"pub mod a;\npub mod b;\n").expect("write lib.rs");
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "user.email", "t@e.com"]);
+        git(&repo, &["config", "user.name", "T"]);
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "init"]);
+        extract_commit(&repo, "HEAD", &store).expect("extract");
+        resolve_snapshot(
+            &store,
+            ResolveOpts {
+                strict: false,
+                test_depth: 2,
+            },
+        )
+        .expect("resolve");
+        let root = read_current(&store).expect("read_current");
+        let os = ObjectStore::open(&store).expect("open store");
+        (tmp, os, root)
+    }
+
+    fn seed_for(ix: &Indexes, name: &str) -> SeedTrace {
+        let id = *ix
+            .by_name
+            .get(name)
+            .and_then(|v| v.first())
+            .unwrap_or_else(|| panic!("symbol {name} not in index"));
+        SeedTrace {
+            symbol: id,
+            name_path: ix
+                .symbols
+                .get(&id)
+                .map(|s| s.name_path.clone())
+                .unwrap_or_default(),
+            source: SeedSource::Explicit,
+            strength: 1.0,
+        }
+    }
+
+    #[test]
+    fn upstream_contains_caller_of_target() {
+        let (_tmp, os, root) = build_two_file_fixture();
+        let ix = Indexes::build(&os, root).expect("build indexes");
+        let seed = seed_for(&ix, "target");
+
+        let front = frontier(
+            &ix,
+            &[seed],
+            FRONTIER_MAX_DEPTH,
+            FRONTIER_MAX_ITEMS,
+            Confidence::Probable,
+        );
+
+        let up_caller = front.items.iter().find(|fi| {
+            fi.direction == FrontierDirection::Upstream && fi.name_path.contains("caller")
+        });
+        assert!(
+            up_caller.is_some(),
+            "caller must appear as an Upstream frontier item; items: {:?}",
+            front
+                .items
+                .iter()
+                .map(|i| (&i.name_path, i.direction))
+                .collect::<Vec<_>>()
+        );
+        let up_caller = up_caller.expect("checked above");
+        assert_eq!(up_caller.file, "src/a.rs", "caller lives in a.rs");
+        assert!(
+            up_caller.why.iter().any(|s| s.kind == EdgeKind::Calls),
+            "upstream justification must include a Calls edge"
+        );
     }
 }
