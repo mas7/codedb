@@ -16,6 +16,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 pub mod belief;
+pub mod belief_context;
 pub mod belief_log;
 pub mod change_fact;
 pub mod change_graph;
