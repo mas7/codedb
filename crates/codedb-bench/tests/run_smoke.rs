@@ -221,6 +221,15 @@ fn smoke_report_files_written_and_three_arms() {
         "table must contain arm name 'codedb'"
     );
 
+    // P1: the codedb arm records the frontier_surfaced field (deterministic).
+    for rec in report.per_task.iter().filter(|r| r.arm == "codedb") {
+        // Field exists and is a plain bool; presence is the compile-time guarantee.
+        let _ = rec.frontier_surfaced;
+    }
+    // Aggregate exposes the frontier surfacing count for the codedb arm.
+    let codedb_agg = report.overall.get("codedb").expect("codedb overall");
+    assert!(codedb_agg.frontier_surfacing_count <= codedb_agg.n_tasks as u32);
+
     drop(dir);
 }
 

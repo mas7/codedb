@@ -48,6 +48,10 @@ pub struct PerTaskRecord {
     /// Whether the packet demonstrated a cross-file structural connection that
     /// the baseline did not surface.
     pub connection_surfaced: bool,
+    /// Whether the served blast-radius frontier surfaced a ground-truth file the
+    /// baseline never read (P1 kill-metric; `false` for baseline arms).
+    #[serde(default)]
+    pub frontier_surfaced: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -75,6 +79,9 @@ pub struct ArmAggregate {
     pub tokens_on_failures_mean: Option<f32>,
     /// Number of tasks where a genuine cross-file structural connection was surfaced.
     pub connection_surfacing_count: u32,
+    /// Number of tasks where the served frontier surfaced blast-radius the
+    /// baseline missed.
+    pub frontier_surfacing_count: u32,
     /// Total number of tasks in this slice.
     pub n_tasks: usize,
 }
@@ -163,6 +170,9 @@ fn arm_aggregate(arm: &str, records: &[&PerTaskRecord], ci_seed: u64) -> ArmAggr
     let connection_surfacing_count =
         records.iter().filter(|r| r.connection_surfaced).count() as u32;
 
+    // Frontier surfacing count.
+    let frontier_surfacing_count = records.iter().filter(|r| r.frontier_surfaced).count() as u32;
+
     ArmAggregate {
         arm: arm.to_owned(),
         recall_10_files_mean,
@@ -173,6 +183,7 @@ fn arm_aggregate(arm: &str, records: &[&PerTaskRecord], ci_seed: u64) -> ArmAggr
         pass_rate: pr,
         tokens_on_failures_mean: tok_stats.tokens_on_failures_mean,
         connection_surfacing_count,
+        frontier_surfacing_count,
         n_tasks,
     }
 }
@@ -402,6 +413,7 @@ mod tests {
             passed,
             timed_out: false,
             connection_surfaced: connection,
+            frontier_surfaced: false,
         }
     }
 

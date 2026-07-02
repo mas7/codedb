@@ -20,7 +20,7 @@ use crate::baseline::{baseline, baseline_fn};
 use crate::codedb_arm::codedb_arm;
 use crate::edit_stage::{apply_and_test, render_prompt, EditorModel};
 use crate::ground_truth::ground_truth;
-use crate::metrics::{connection_surfaced, ordered_files, recall_at_k};
+use crate::metrics::{connection_surfaced, frontier_surfaced, ordered_files, recall_at_k};
 use crate::replay::{build_task, selected_commits, BenchError};
 use crate::report::{aggregate, write_json, PerTaskRecord, Report};
 use crate::snapshot::build_parent_snapshot;
@@ -200,6 +200,10 @@ pub fn run_benchmark(
             &bl.surfaced_files,
         );
 
+        // P1 blast-coverage: does the served (un-budgeted) frontier expose gt
+        // files the whole-file baseline missed?
+        let front_surfaced = frontier_surfaced(&codedb.packet, &gt.files, &bl.surfaced_files);
+
         // Build codedb PerTaskRecord.
         let codedb_files_ordered = ordered_files(&codedb.result.items);
         let gt_symbols_str: BTreeSet<String> = gt.symbols.clone();
@@ -220,6 +224,7 @@ pub fn run_benchmark(
             passed: codedb_passed,
             timed_out: codedb_timed_out,
             connection_surfaced: conn_surfaced,
+            frontier_surfaced: front_surfaced,
         });
 
         // Baseline edit stage + PerTaskRecord (bl already computed above).
@@ -256,6 +261,7 @@ pub fn run_benchmark(
             passed: bl_passed,
             timed_out: bl_timed_out,
             connection_surfaced: false,
+            frontier_surfaced: false,
         });
 
         // ----------------------------------------------------------------
@@ -296,6 +302,7 @@ pub fn run_benchmark(
             passed: blfn_passed,
             timed_out: blfn_timed_out,
             connection_surfaced: false,
+            frontier_surfaced: false,
         });
     }
 

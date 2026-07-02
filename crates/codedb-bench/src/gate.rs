@@ -537,6 +537,7 @@ mod tests {
             pass_rate,
             tokens_on_failures_mean: None,
             connection_surfacing_count: 0,
+            frontier_surfacing_count: 0,
             n_tasks,
         }
     }
@@ -562,6 +563,7 @@ mod tests {
         arm: &str,
         bucket: SizeBucket,
         connection: bool,
+        frontier: bool,
     ) -> PerTaskRecord {
         PerTaskRecord {
             task_id: task_id.to_owned(),
@@ -577,6 +579,7 @@ mod tests {
             passed: true,
             timed_out: false,
             connection_surfaced: connection,
+            frontier_surfaced: frontier,
         }
     }
 
@@ -649,16 +652,16 @@ mod tests {
 
         // per_task: 4 M+L tasks (2 codedb connected, 2 not) → frac = 2/4 = 0.5.
         let per_task = vec![
-            make_per_task("m1", "codedb", SizeBucket::Medium, true),
-            make_per_task("m2", "codedb", SizeBucket::Medium, false),
-            make_per_task("m1", "baseline", SizeBucket::Medium, false),
-            make_per_task("m2", "baseline", SizeBucket::Medium, false),
-            make_per_task("l1", "codedb", SizeBucket::Large, true),
-            make_per_task("l2", "codedb", SizeBucket::Large, false),
-            make_per_task("l1", "baseline", SizeBucket::Large, false),
-            make_per_task("l2", "baseline", SizeBucket::Large, false),
-            make_per_task("s1", "codedb", SizeBucket::Small, false),
-            make_per_task("s1", "baseline", SizeBucket::Small, false),
+            make_per_task("m1", "codedb", SizeBucket::Medium, true, false),
+            make_per_task("m2", "codedb", SizeBucket::Medium, false, false),
+            make_per_task("m1", "baseline", SizeBucket::Medium, false, false),
+            make_per_task("m2", "baseline", SizeBucket::Medium, false, false),
+            make_per_task("l1", "codedb", SizeBucket::Large, true, false),
+            make_per_task("l2", "codedb", SizeBucket::Large, false, false),
+            make_per_task("l1", "baseline", SizeBucket::Large, false, false),
+            make_per_task("l2", "baseline", SizeBucket::Large, false, false),
+            make_per_task("s1", "codedb", SizeBucket::Small, false, false),
+            make_per_task("s1", "baseline", SizeBucket::Small, false, false),
         ];
 
         Report {
@@ -935,6 +938,7 @@ mod tests {
                 "codedb",
                 SizeBucket::Small,
                 false,
+                false,
             )],
             gate_config_hash: Some(correct_hash),
         };
@@ -954,7 +958,13 @@ mod tests {
             tokenizer_id: "chars/4".to_owned(),
             by_bucket: BTreeMap::new(),
             overall: BTreeMap::new(),
-            per_task: vec![make_per_task("m1", "codedb", SizeBucket::Medium, false)],
+            per_task: vec![make_per_task(
+                "m1",
+                "codedb",
+                SizeBucket::Medium,
+                false,
+                false,
+            )],
             gate_config_hash: Some(correct_hash),
         };
 
