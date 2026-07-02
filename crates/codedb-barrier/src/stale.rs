@@ -244,6 +244,7 @@ mod tests {
             view_header: Some(header),
             memory: vec![],
             mem_used_tokens: 0,
+            beliefs: vec![],
         }
     }
 
@@ -384,6 +385,7 @@ mod tests {
             view_header: None,
             memory: vec![],
             mem_used_tokens: 0,
+            beliefs: vec![],
         };
 
         let current_view = make_view(&[]);

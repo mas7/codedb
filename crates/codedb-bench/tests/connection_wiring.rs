@@ -197,6 +197,7 @@ fn baseline_skips_b_and_connection_surfaced_true_with_correct_wiring() {
         view_header: None,
         memory: vec![],
         mem_used_tokens: 0,
+        beliefs: vec![],
     };
 
     // file_of_symbol: caller_sym → "src/a.rs" (cross-file from b.rs item).

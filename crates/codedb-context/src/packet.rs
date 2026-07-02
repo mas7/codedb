@@ -33,6 +33,9 @@ pub struct TaskRequest {
     pub memory_fragments: Vec<crate::advisory::MemoryFragment>,
     /// When `true`, unused memory budget is reclaimed for code free-fill.
     pub reclaim_mem: bool,
+    /// Beliefs to carry on the resulting packet (built + freshness-stamped by
+    /// `codedb-memory`).  Metadata-only in P0: they do not consume `token_budget`.
+    pub beliefs: Vec<crate::beliefs::Belief>,
 }
 
 /// How much of a symbol's source body to include in a [`PackedItem`].
@@ -180,6 +183,11 @@ pub struct ContextPacket {
     /// Zero (and absent from JSON) when no memory was packed.
     #[serde(default, skip_serializing_if = "crate::packet::is_zero")]
     pub mem_used_tokens: u32,
+    /// Beliefs carried with this packet, each with a re-derived tier + freshness.
+    ///
+    /// Empty (and absent from JSON) when no beliefs were served.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub beliefs: Vec<crate::beliefs::Belief>,
 }
 
 impl ContextPacket {
@@ -242,6 +250,7 @@ mod tests {
             view_header: None,
             memory: vec![],
             mem_used_tokens: 0,
+            beliefs: vec![],
         }
     }
 
@@ -295,6 +304,7 @@ mod tests {
             view_header: None,
             memory: vec![],
             mem_used_tokens: 0,
+            beliefs: vec![],
         };
 
         let json = serde_json::to_string_pretty(&p_with_none).expect("serialize");
@@ -427,5 +437,36 @@ mod tests {
             json.contains("\"Durable\""),
             "JSON must contain Durable layer"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Task 5: beliefs threaded through the packet (serde-optional, byte-identical)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn beliefs_empty_packet_has_no_beliefs_key() {
+        // Reuse the existing minimal packet; beliefs default to empty ⇒ no JSON key.
+        let json = serde_json::to_string(&minimal_packet()).expect("serialize");
+        assert!(
+            !json.contains("\"beliefs\""),
+            "empty beliefs must produce no 'beliefs' key; got: {json}"
+        );
+    }
+
+    #[test]
+    fn packet_with_beliefs_gains_beliefs_key() {
+        use crate::beliefs::{Belief, BeliefKind, BeliefStatus, Tier};
+        let mut p = minimal_packet();
+        p.beliefs = vec![Belief {
+            kind: BeliefKind::SymbolNote,
+            claim: "c".into(),
+            anchor_symbols: vec![Hash::of(b"s")],
+            tier: Tier::TestVerified,
+            status: BeliefStatus::Fresh,
+            est_tokens: 1,
+        }];
+        let json = serde_json::to_string(&p).expect("serialize");
+        assert!(json.contains("\"beliefs\""), "Some(beliefs) must add the key");
+        assert!(json.contains("TestVerified"));
     }
 }

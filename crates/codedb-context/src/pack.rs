@@ -553,6 +553,7 @@ mod tests {
             advisory_candidates: vec![],
             memory_fragments: vec![],
             reclaim_mem: false,
+            beliefs: vec![],
         }
     }
 
@@ -907,6 +908,7 @@ mod tests {
             advisory_candidates: vec![],
             memory_fragments: vec![],
             reclaim_mem: false,
+            beliefs: vec![],
         };
         use crate::advisory::{FragKind, FreshnessTag, MemoryFragment};
         let req_with_frags = TaskRequest {
@@ -976,6 +978,7 @@ mod tests {
             advisory_candidates: vec![],
             memory_fragments: vec![], // no frags → all 15 mem tokens available to reclaim
             reclaim_mem: true,
+            beliefs: vec![],
         };
         let req_no_reclaim = TaskRequest {
             reclaim_mem: false,

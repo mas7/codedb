@@ -86,6 +86,7 @@ pub fn codedb_arm(
         advisory_candidates: vec![],
         memory_fragments: vec![],
         reclaim_mem: false,
+        beliefs: vec![],
     };
 
     let packet = context_for_task(&snap.os, snap.root, &req)

@@ -239,6 +239,7 @@ fn make_sim_packet(
         view_header: Some(header),
         memory: vec![],
         mem_used_tokens: 0,
+        beliefs: vec![],
     };
 
     (packet, packet_inputs)

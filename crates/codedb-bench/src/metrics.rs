@@ -461,6 +461,7 @@ mod tests {
             view_header: None,
             memory: vec![],
             mem_used_tokens: 0,
+            beliefs: vec![],
         }
     }
 

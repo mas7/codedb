@@ -363,6 +363,7 @@ pub fn context_for_task_with_memory(
         advisory_candidates: advisory,
         memory_fragments: fragments,
         reclaim_mem: base_req.reclaim_mem,
+        beliefs: base_req.beliefs.clone(),
     };
 
     context_for_task(os, root, &augmented_req)
@@ -767,6 +768,7 @@ mod tests {
             advisory_candidates: vec![],
             memory_fragments: vec![],
             reclaim_mem: false,
+            beliefs: vec![],
         };
 
         // v1 path: no advisory → sql_keys symbols not reachable from record.
@@ -908,6 +910,7 @@ mod tests {
             advisory_candidates: vec![],
             memory_fragments: vec![],
             reclaim_mem: false,
+            beliefs: vec![],
         };
 
         let packet = context_for_task_with_memory(&os, root, &req, &view, 500, 10, 3000)

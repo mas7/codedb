@@ -381,6 +381,7 @@ mod tests {
             advisory_candidates: vec![],
             memory_fragments: vec![],
             reclaim_mem: false,
+            beliefs: vec![],
         };
 
         let seeds = seed(&ix, &req);
@@ -443,6 +444,7 @@ mod tests {
             advisory_candidates: vec![],
             memory_fragments: vec![],
             reclaim_mem: false,
+            beliefs: vec![],
         };
 
         let seeds = seed(&ix, &req);
@@ -488,6 +490,7 @@ mod tests {
             advisory_candidates: vec![],
             memory_fragments: vec![],
             reclaim_mem: false,
+            beliefs: vec![],
         };
 
         let seeds = seed(&ix, &req);
@@ -524,6 +527,7 @@ mod tests {
             advisory_candidates: vec![],
             memory_fragments: vec![],
             reclaim_mem: false,
+            beliefs: vec![],
         };
 
         let seeds = seed(&ix, &req);
@@ -558,6 +562,7 @@ mod tests {
             advisory_candidates: vec![],
             memory_fragments: vec![],
             reclaim_mem: false,
+            beliefs: vec![],
         };
         let seeds_connect = seed(&ix, &req_connect);
         let connect_seed = seeds_connect
@@ -605,6 +610,7 @@ mod tests {
             advisory_candidates: vec![],
             memory_fragments: vec![],
             reclaim_mem: false,
+            beliefs: vec![],
         };
 
         let seeds = seed(&ix, &req);
@@ -657,6 +663,7 @@ mod tests {
             advisory_candidates: vec![],
             memory_fragments: vec![],
             reclaim_mem: false,
+            beliefs: vec![],
         };
 
         let seeds = seed(&ix, &req);
@@ -731,6 +738,7 @@ mod tests {
             advisory_candidates: vec![],
             memory_fragments: vec![],
             reclaim_mem: false,
+            beliefs: vec![],
         };
 
         let seeds = seed(&ix, &req);
@@ -809,6 +817,7 @@ mod tests {
             advisory_candidates: vec![],
             memory_fragments: vec![],
             reclaim_mem: false,
+            beliefs: vec![],
         };
 
         let seeds_a = seed(&ix, &req);

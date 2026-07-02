@@ -160,6 +160,7 @@ fn budget_discipline_and_est_tokens_consistency() {
                     advisory_candidates: vec![],
                     memory_fragments: vec![],
                     reclaim_mem: false,
+                    beliefs: vec![],
                 };
 
                 let packet = context_for_task(&os, root, &req).expect("context_for_task");
@@ -236,6 +237,7 @@ fn determinism() {
         advisory_candidates: vec![],
         memory_fragments: vec![],
         reclaim_mem: false,
+        beliefs: vec![],
     };
 
     let p1 = context_for_task(&os, root, &req).expect("context_for_task 1");
@@ -371,6 +373,7 @@ fn flag_surfacing_low_confidence_edge() {
         advisory_candidates: vec![],
         memory_fragments: vec![],
         reclaim_mem: false,
+        beliefs: vec![],
     };
     let packet = context_for_task(&os, root, &req).expect("context_for_task");
     assert!(
@@ -425,6 +428,7 @@ fn advisory_seeds_always_empty() {
             advisory_candidates: vec![],
             memory_fragments: vec![],
             reclaim_mem: false,
+            beliefs: vec![],
         };
         let packet = context_for_task(&os, root, &req).expect("context_for_task");
         assert!(

@@ -142,6 +142,7 @@ pub fn context_for_task(
         view_header: None,
         memory: packed.memory,
         mem_used_tokens: packed.mem_used,
+        beliefs: req.beliefs.clone(),
     })
 }
 
@@ -228,6 +229,7 @@ mod tests {
             advisory_candidates: vec![],
             memory_fragments: vec![],
             reclaim_mem: false,
+            beliefs: vec![],
         }
     }
 

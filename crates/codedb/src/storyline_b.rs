@@ -621,6 +621,7 @@ pub fn run_storyline_b<E: EditorModel>(
             advisory_candidates: vec![],
             memory_fragments: vec![],
             reclaim_mem: false,
+            beliefs: vec![],
         };
 
         // -- With-memory arm --

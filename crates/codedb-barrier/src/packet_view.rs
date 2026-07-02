@@ -185,6 +185,7 @@ mod tests {
             view_header: Some(header),
             memory: vec![],
             mem_used_tokens: 0,
+            beliefs: vec![],
         }
     }
 

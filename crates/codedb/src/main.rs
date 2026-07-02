@@ -884,6 +884,7 @@ fn main() -> anyhow::Result<()> {
                 view_header: Some(header),
                 memory: vec![],
                 mem_used_tokens: 0,
+                beliefs: vec![],
             };
 
             // Minimal lineage: just the tool chain.
@@ -1327,6 +1328,7 @@ fn main() -> anyhow::Result<()> {
                 advisory_candidates: vec![],
                 memory_fragments: vec![],
                 reclaim_mem: false,
+                beliefs: vec![],
             };
 
             let packet = if no_memory {
