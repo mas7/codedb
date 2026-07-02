@@ -555,6 +555,7 @@ mod tests {
             reclaim_mem: false,
             want_frontier: false,
             beliefs: vec![],
+            proposed_change: None,
         }
     }
 
@@ -911,6 +912,7 @@ mod tests {
             reclaim_mem: false,
             want_frontier: false,
             beliefs: vec![],
+            proposed_change: None,
         };
         use crate::advisory::{FragKind, FreshnessTag, MemoryFragment};
         let req_with_frags = TaskRequest {
@@ -982,6 +984,7 @@ mod tests {
             reclaim_mem: true,
             want_frontier: false,
             beliefs: vec![],
+            proposed_change: None,
         };
         let req_no_reclaim = TaskRequest {
             reclaim_mem: false,

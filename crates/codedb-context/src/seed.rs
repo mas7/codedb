@@ -383,6 +383,7 @@ mod tests {
             reclaim_mem: false,
             want_frontier: false,
             beliefs: vec![],
+            proposed_change: None,
         };
 
         let seeds = seed(&ix, &req);
@@ -447,6 +448,7 @@ mod tests {
             reclaim_mem: false,
             want_frontier: false,
             beliefs: vec![],
+            proposed_change: None,
         };
 
         let seeds = seed(&ix, &req);
@@ -494,6 +496,7 @@ mod tests {
             reclaim_mem: false,
             want_frontier: false,
             beliefs: vec![],
+            proposed_change: None,
         };
 
         let seeds = seed(&ix, &req);
@@ -532,6 +535,7 @@ mod tests {
             reclaim_mem: false,
             want_frontier: false,
             beliefs: vec![],
+            proposed_change: None,
         };
 
         let seeds = seed(&ix, &req);
@@ -568,6 +572,7 @@ mod tests {
             reclaim_mem: false,
             want_frontier: false,
             beliefs: vec![],
+            proposed_change: None,
         };
         let seeds_connect = seed(&ix, &req_connect);
         let connect_seed = seeds_connect
@@ -617,6 +622,7 @@ mod tests {
             reclaim_mem: false,
             want_frontier: false,
             beliefs: vec![],
+            proposed_change: None,
         };
 
         let seeds = seed(&ix, &req);
@@ -671,6 +677,7 @@ mod tests {
             reclaim_mem: false,
             want_frontier: false,
             beliefs: vec![],
+            proposed_change: None,
         };
 
         let seeds = seed(&ix, &req);
@@ -747,6 +754,7 @@ mod tests {
             reclaim_mem: false,
             want_frontier: false,
             beliefs: vec![],
+            proposed_change: None,
         };
 
         let seeds = seed(&ix, &req);
@@ -827,6 +835,7 @@ mod tests {
             reclaim_mem: false,
             want_frontier: false,
             beliefs: vec![],
+            proposed_change: None,
         };
 
         let seeds_a = seed(&ix, &req);

@@ -358,6 +358,7 @@ mod tests {
             reclaim_mem: false,
             want_frontier: false,
             beliefs: vec![],
+            proposed_change: None,
         }
     }
 

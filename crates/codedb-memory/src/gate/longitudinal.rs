@@ -235,6 +235,7 @@ pub fn replay_storyline_with_view(
         reclaim_mem: false,
         want_frontier: false,
         beliefs: vec![],
+        proposed_change: None,
     };
 
     // --- With-memory arm ---

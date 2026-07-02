@@ -172,6 +172,9 @@ pub fn context_for_task(
         mem_used_tokens: packed.mem_used,
         beliefs: req.beliefs.clone(),
         frontier: front.items,
+        // Placeholder: the computed preserved/renegotiated contract frontier is
+        // assembled in Task 5. Absent from JSON while empty.
+        contracts: Vec::new(),
     })
 }
 
@@ -260,6 +263,7 @@ mod tests {
             reclaim_mem: false,
             want_frontier: false,
             beliefs: vec![],
+            proposed_change: None,
         }
     }
 

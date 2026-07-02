@@ -162,6 +162,7 @@ fn budget_discipline_and_est_tokens_consistency() {
                     reclaim_mem: false,
                     want_frontier: false,
                     beliefs: vec![],
+                    proposed_change: None,
                 };
 
                 let packet = context_for_task(&os, root, &req).expect("context_for_task");
@@ -240,6 +241,7 @@ fn determinism() {
         reclaim_mem: false,
         want_frontier: false,
         beliefs: vec![],
+        proposed_change: None,
     };
 
     let p1 = context_for_task(&os, root, &req).expect("context_for_task 1");
@@ -270,6 +272,7 @@ fn frontier_packet_json_is_deterministic() {
         reclaim_mem: false,
         want_frontier: true,
         beliefs: vec![],
+        proposed_change: None,
     };
     let a = context_for_task(&os, root, &req).expect("a");
     let b = context_for_task(&os, root, &req).expect("b");
@@ -403,6 +406,7 @@ fn flag_surfacing_low_confidence_edge() {
         reclaim_mem: false,
         want_frontier: false,
         beliefs: vec![],
+        proposed_change: None,
     };
     let packet = context_for_task(&os, root, &req).expect("context_for_task");
     assert!(
@@ -459,6 +463,7 @@ fn advisory_seeds_always_empty() {
             reclaim_mem: false,
             want_frontier: false,
             beliefs: vec![],
+            proposed_change: None,
         };
         let packet = context_for_task(&os, root, &req).expect("context_for_task");
         assert!(

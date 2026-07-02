@@ -241,6 +241,7 @@ fn make_sim_packet(
         mem_used_tokens: 0,
         beliefs: vec![],
         frontier: vec![],
+        contracts: vec![],
     };
 
     (packet, packet_inputs)

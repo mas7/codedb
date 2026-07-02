@@ -187,6 +187,7 @@ mod tests {
             mem_used_tokens: 0,
             beliefs: vec![],
             frontier: vec![],
+            contracts: vec![],
         }
     }
 

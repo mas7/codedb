@@ -623,6 +623,7 @@ pub fn run_storyline_b<E: EditorModel>(
             reclaim_mem: false,
             want_frontier: false,
             beliefs: vec![],
+            proposed_change: None,
         };
 
         // -- With-memory arm --

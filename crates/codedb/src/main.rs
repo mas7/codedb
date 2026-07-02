@@ -893,6 +893,7 @@ fn main() -> anyhow::Result<()> {
                 mem_used_tokens: 0,
                 beliefs: vec![],
                 frontier: vec![],
+                contracts: vec![],
             };
 
             // Minimal lineage: just the tool chain.
@@ -1340,6 +1341,7 @@ fn main() -> anyhow::Result<()> {
                 reclaim_mem: false,
                 want_frontier: frontier,
                 beliefs: vec![],
+                proposed_change: None,
             };
 
             let packet = if beliefs {

@@ -40,6 +40,9 @@ pub struct TaskRequest {
     /// Beliefs to carry on the resulting packet (built + freshness-stamped by
     /// `codedb-memory`).  Metadata-only in P0: they do not consume `token_budget`.
     pub beliefs: Vec<crate::beliefs::Belief>,
+    /// Optional proposed change; when `Some`, the pipeline computes and serves the
+    /// preserved/renegotiated contract frontier for its edit sites.
+    pub proposed_change: Option<crate::contracts::ProposedChange>,
 }
 
 /// How much of a symbol's source body to include in a [`PackedItem`].
@@ -203,6 +206,11 @@ pub struct ContextPacket {
     /// unaffected.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub frontier: Vec<crate::frontier::FrontierItem>,
+    /// Preserved/renegotiated contract frontier for a proposed change.
+    ///
+    /// Empty (and absent from JSON) when `TaskRequest::proposed_change` was `None`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contracts: Vec<crate::contracts::EdgeContract>,
 }
 
 impl ContextPacket {
@@ -267,6 +275,7 @@ mod tests {
             mem_used_tokens: 0,
             beliefs: vec![],
             frontier: vec![],
+            contracts: vec![],
         }
     }
 
@@ -322,6 +331,7 @@ mod tests {
             mem_used_tokens: 0,
             beliefs: vec![],
             frontier: vec![],
+            contracts: vec![],
         };
 
         let json = serde_json::to_string_pretty(&p_with_none).expect("serialize");
@@ -503,5 +513,45 @@ mod tests {
             !json.contains("\"frontier\""),
             "empty frontier must produce no 'frontier' key; got: {json}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Task 2: contracts section (serde-optional, byte-identical when empty)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn no_contracts_packet_is_byte_identical_to_v1_baseline() {
+        let mut p = minimal_packet();
+        p.contracts = vec![];
+        let json = serde_json::to_string_pretty(&p).expect("serialize");
+        assert!(
+            !json.contains("\"contracts\""),
+            "contracts=[] must produce no 'contracts' key; got: {json}"
+        );
+    }
+
+    #[test]
+    fn some_contracts_gain_contracts_key() {
+        use crate::contracts::{ContractStatus, EdgeContract, FrontierDir, Tier};
+        let mut p = minimal_packet();
+        p.contracts = vec![EdgeContract {
+            relier: Hash::of(b"c"),
+            relier_name_path: "crate::a::caller".into(),
+            relied_on: Hash::of(b"t"),
+            relied_on_name_path: "crate::b::target".into(),
+            edge_confidence: Confidence::Exact,
+            hops: 1,
+            direction: FrontierDir::Upstream,
+            status: ContractStatus::Renegotiated,
+            tier: Tier::T1,
+            guard_test: None,
+            guard_test_name_path: None,
+        }];
+        let json = serde_json::to_string(&p).expect("serialize");
+        assert!(
+            json.contains("\"contracts\""),
+            "contracts=[..] must produce key; got {json}"
+        );
+        assert!(json.contains("Renegotiated"));
     }
 }

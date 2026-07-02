@@ -137,6 +137,7 @@ fn belief_round_trips_write_anchor_serve_with_correct_tier_and_freshness() {
         reclaim_mem: false,
         want_frontier: false,
         beliefs: vec![],
+        proposed_change: None,
     };
 
     let packet = context_for_task_with_beliefs(&os, root, &base_req, &beliefs).expect("serve");
