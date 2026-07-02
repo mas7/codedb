@@ -144,6 +144,163 @@ fn name_of(ix: &Indexes, id: Hash) -> String {
         .unwrap_or_default()
 }
 
+use std::collections::{HashSet, VecDeque};
+
+/// Maximum inbound BFS depth for transitive reliers (up-chain blast bound).
+/// Matches `crate::expand::MAX_DEPTH`.
+pub const MAX_CONTRACT_DEPTH: u32 = 2;
+
+/// Compute the preserved/renegotiated contract frontier for a proposed change.
+///
+/// For each edit site `X`:
+/// - **Up-chain (blast).** A bounded inbound BFS over `Calls` edges (`edges_in`,
+///   confidence `>= floor`) collects every symbol that transitively relies on `X`.
+///   Each relier yields an [`EdgeContract`] whose [`ContractStatus`] is
+///   [`upstream_status`] of `X`'s change kind and whose [`Tier`] is `T1` iff a
+///   `TestsCovers` test guards the *relier*.
+/// - **Down-chain (firewall).** Direct outbound `Calls` edges (`X` relies-on `D`)
+///   are emitted as [`FrontierDir::Downstream`] [`ContractStatus::Preserved`]
+///   contracts (editing `X` cannot change what `D` promises).
+///
+/// Output is deduped by `(direction, relier, relied_on)` and sorted deterministically.
+#[must_use]
+pub fn contract_frontier(
+    ix: &Indexes,
+    change: &ProposedChange,
+    max_depth: u32,
+    floor: Confidence,
+) -> Vec<EdgeContract> {
+    let mut out: Vec<EdgeContract> = Vec::new();
+    let edit_set: HashSet<Hash> = change.edit_sites.iter().map(|e| e.symbol).collect();
+
+    for site in &change.edit_sites {
+        let status = upstream_status(site.kind);
+
+        // ---- Up-chain: bounded inbound BFS over Calls edges. ----
+        let mut visited: HashSet<Hash> = HashSet::new();
+        visited.insert(site.symbol);
+        let mut queue: VecDeque<(Hash, u32)> = VecDeque::new();
+        queue.push_back((site.symbol, 0));
+
+        while let Some((node, depth)) = queue.pop_front() {
+            if depth >= max_depth {
+                continue;
+            }
+            let in_edges = match ix.edges_in.get(&node) {
+                Some(v) => v,
+                None => continue,
+            };
+            for er in in_edges {
+                if er.kind != EdgeKind::Calls || er.confidence < floor {
+                    continue;
+                }
+                let caller = match er.other {
+                    Endpoint::Symbol(h) => h,
+                    _ => continue, // File / RefOccurrence / External / Opaque are not reliers
+                };
+                if !ix.symbols.contains_key(&caller) || !visited.insert(caller) {
+                    continue;
+                }
+                let hops = depth + 1;
+                let (guard_test, guard_name) = match guard_test_for(ix, caller) {
+                    Some((t, n)) => (Some(t), Some(n)),
+                    None => (None, None),
+                };
+                let tier = if guard_test.is_some() {
+                    Tier::T1
+                } else {
+                    Tier::T0
+                };
+                out.push(EdgeContract {
+                    relier: caller,
+                    relier_name_path: name_of(ix, caller),
+                    relied_on: node,
+                    relied_on_name_path: name_of(ix, node),
+                    edge_confidence: er.confidence,
+                    hops,
+                    direction: FrontierDir::Upstream,
+                    status,
+                    tier,
+                    guard_test,
+                    guard_test_name_path: guard_name,
+                });
+                queue.push_back((caller, hops));
+            }
+        }
+
+        // ---- Down-chain: direct firewalls (X relies-on D). ----
+        if let Some(out_edges) = ix.edges_out.get(&site.symbol) {
+            let mut seen_down: HashSet<Hash> = HashSet::new();
+            for er in out_edges {
+                if er.kind != EdgeKind::Calls || er.confidence < floor {
+                    continue;
+                }
+                let callee = match er.other {
+                    Endpoint::Symbol(h) => h,
+                    _ => continue,
+                };
+                if edit_set.contains(&callee)
+                    || !ix.symbols.contains_key(&callee)
+                    || !seen_down.insert(callee)
+                {
+                    continue;
+                }
+                let (guard_test, guard_name) = match guard_test_for(ix, callee) {
+                    Some((t, n)) => (Some(t), Some(n)),
+                    None => (None, None),
+                };
+                let tier = if guard_test.is_some() {
+                    Tier::T1
+                } else {
+                    Tier::T0
+                };
+                out.push(EdgeContract {
+                    relier: site.symbol,
+                    relier_name_path: name_of(ix, site.symbol),
+                    relied_on: callee,
+                    relied_on_name_path: name_of(ix, callee),
+                    edge_confidence: er.confidence,
+                    hops: 1,
+                    direction: FrontierDir::Downstream,
+                    status: ContractStatus::Preserved,
+                    tier,
+                    guard_test,
+                    guard_test_name_path: guard_name,
+                });
+            }
+        }
+    }
+
+    out.sort_by(|a, b| {
+        dir_ord(a.direction)
+            .cmp(&dir_ord(b.direction))
+            .then_with(|| status_ord(a.status).cmp(&status_ord(b.status)))
+            .then_with(|| a.relier_name_path.cmp(&b.relier_name_path))
+            .then_with(|| a.relier.cmp(&b.relier))
+            .then_with(|| a.relied_on.cmp(&b.relied_on))
+    });
+    out.dedup_by(|a, b| {
+        a.direction == b.direction && a.relier == b.relier && a.relied_on == b.relied_on
+    });
+    out
+}
+
+/// Stable sort rank for a direction (Upstream first — the blast frontier).
+fn dir_ord(d: FrontierDir) -> u8 {
+    match d {
+        FrontierDir::Upstream => 0,
+        FrontierDir::Downstream => 1,
+    }
+}
+
+/// Stable sort rank for a status (Renegotiated first — the actionable set).
+fn status_ord(s: ContractStatus) -> u8 {
+    match s {
+        ContractStatus::Renegotiated => 0,
+        ContractStatus::Preserved => 1,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,5 +458,117 @@ mod tests {
             guard_test_for(&ix, orphan).is_none(),
             "orphan should be unguarded"
         );
+    }
+
+    #[test]
+    fn signature_change_renegotiates_direct_caller_and_tiers_it() {
+        // Seed on the leaf `connect`; `disconnect` relies on it and is covered by `t`.
+        let (_tmp, os, root) = build_fixture();
+        let ix = Indexes::build(&os, root).expect("build");
+        let connect = *ix
+            .by_name
+            .get("connect")
+            .and_then(|v| v.first())
+            .expect("connect id");
+
+        let change = ProposedChange {
+            edit_sites: vec![EditSite {
+                symbol: connect,
+                kind: ChangeKind::SignatureModified,
+            }],
+        };
+        let frontier = contract_frontier(&ix, &change, MAX_CONTRACT_DEPTH, Confidence::Textual);
+
+        let up: Vec<&EdgeContract> = frontier
+            .iter()
+            .filter(|c| c.direction == FrontierDir::Upstream)
+            .collect();
+        assert!(
+            !up.is_empty(),
+            "at least one upstream caller of connect expected"
+        );
+        assert!(
+            up.iter().all(|c| c.status == ContractStatus::Renegotiated),
+            "signature change must renegotiate every upstream contract"
+        );
+        // `disconnect` is a non-test caller of connect, covered by test `t` ⇒ its contract is T1.
+        assert!(
+            up.iter().any(|c| c.tier == Tier::T1),
+            "a test-guarded upstream contract must be T1; got {:?}",
+            up.iter()
+                .map(|c| (c.tier, &c.relier_name_path))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn body_change_preserves_upstream_contracts() {
+        let (_tmp, os, root) = build_fixture();
+        let ix = Indexes::build(&os, root).expect("build");
+        let connect = *ix
+            .by_name
+            .get("connect")
+            .and_then(|v| v.first())
+            .expect("connect id");
+        let change = ProposedChange {
+            edit_sites: vec![EditSite {
+                symbol: connect,
+                kind: ChangeKind::BodyModified,
+            }],
+        };
+        let frontier = contract_frontier(&ix, &change, MAX_CONTRACT_DEPTH, Confidence::Textual);
+        assert!(
+            frontier
+                .iter()
+                .filter(|c| c.direction == FrontierDir::Upstream)
+                .all(|c| c.status == ContractStatus::Preserved),
+            "body-only change must preserve all upstream contracts"
+        );
+    }
+
+    #[test]
+    fn frontier_is_deterministic() {
+        let (_tmp, os, root) = build_fixture();
+        let ix = Indexes::build(&os, root).expect("build");
+        let connect = *ix
+            .by_name
+            .get("connect")
+            .and_then(|v| v.first())
+            .expect("connect id");
+        let change = ProposedChange {
+            edit_sites: vec![EditSite {
+                symbol: connect,
+                kind: ChangeKind::SignatureModified,
+            }],
+        };
+        let a = contract_frontier(&ix, &change, MAX_CONTRACT_DEPTH, Confidence::Textual);
+        let b = contract_frontier(&ix, &change, MAX_CONTRACT_DEPTH, Confidence::Textual);
+        assert_eq!(a, b, "contract_frontier must be byte-deterministic across calls");
+    }
+
+    #[test]
+    fn confidence_floor_excludes_weak_edges() {
+        let (_tmp, os, root) = build_fixture();
+        let ix = Indexes::build(&os, root).expect("build");
+        let connect = *ix
+            .by_name
+            .get("connect")
+            .and_then(|v| v.first())
+            .expect("connect id");
+        let change = ProposedChange {
+            edit_sites: vec![EditSite {
+                symbol: connect,
+                kind: ChangeKind::SignatureModified,
+            }],
+        };
+        let exact = contract_frontier(&ix, &change, MAX_CONTRACT_DEPTH, Confidence::Exact);
+        let textual = contract_frontier(&ix, &change, MAX_CONTRACT_DEPTH, Confidence::Textual);
+        assert!(
+            exact.len() <= textual.len(),
+            "Exact floor ({}) must yield <= contracts than Textual floor ({})",
+            exact.len(),
+            textual.len()
+        );
+        assert!(exact.iter().all(|c| c.edge_confidence >= Confidence::Exact));
     }
 }
