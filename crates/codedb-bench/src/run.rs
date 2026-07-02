@@ -45,6 +45,17 @@ pub struct RunConfig {
     pub seeds: u32,
     /// Wall-clock timeout for each `cargo test` invocation.
     pub test_timeout: Duration,
+    /// BLAKE3 hex hash of the pre-registered [`crate::gate::GateConfig`] this run
+    /// is executed under, stamped into [`Report::gate_config_hash`].
+    ///
+    /// `None` for exploratory runs; `Some(hash)` makes the report admissible to
+    /// the formal gate (`gate eval` rejects a `None` report as un-pre-registered).
+    pub gate_config_hash: Option<String>,
+    /// Exact task-id allowlist (the pre-registered gate set). When `Some`, the
+    /// run evaluates precisely these task ids (scanning history to find them all)
+    /// instead of the newest-first `max_tasks` — so the gate touches only its
+    /// pinned set. `None` = newest-first selection (exploratory runs).
+    pub gate_task_ids: Option<std::collections::BTreeSet<String>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -88,17 +99,37 @@ pub fn run_benchmark(
     // -----------------------------------------------------------------------
     // Step 1: collect tasks
     // -----------------------------------------------------------------------
-    // Over-sample by 4× to account for out-of-scope commits.
-    let candidate_shas = selected_commits(&cfg.repo, cfg.max_tasks.saturating_mul(4))?;
-
-    let mut tasks = Vec::with_capacity(cfg.max_tasks);
-    for sha in &candidate_shas {
-        if tasks.len() >= cfg.max_tasks {
-            break;
+    let mut tasks = Vec::new();
+    match &cfg.gate_task_ids {
+        // Pre-registered gate set: evaluate EXACTLY these task ids. Scan history
+        // deeply (the ids may be an older window) and keep only the allowlisted
+        // ones; stop once all are found.
+        Some(allow) => {
+            let candidate_shas = selected_commits(&cfg.repo, 100_000)?;
+            for sha in &candidate_shas {
+                if tasks.len() >= allow.len() {
+                    break;
+                }
+                if let Some(task) = build_task(&cfg.repo, sha)? {
+                    if allow.contains(&task.id) {
+                        tasks.push(task);
+                    }
+                }
+            }
         }
-        match build_task(&cfg.repo, sha)? {
-            Some(task) => tasks.push(task),
-            None => continue,
+        // Exploratory: newest-first, up to `max_tasks` in-scope. Over-sample by
+        // 4× to account for out-of-scope commits.
+        None => {
+            let candidate_shas = selected_commits(&cfg.repo, cfg.max_tasks.saturating_mul(4))?;
+            for sha in &candidate_shas {
+                if tasks.len() >= cfg.max_tasks {
+                    break;
+                }
+                match build_task(&cfg.repo, sha)? {
+                    Some(task) => tasks.push(task),
+                    None => continue,
+                }
+            }
         }
     }
 
@@ -272,7 +303,10 @@ pub fn run_benchmark(
     // Step 3: aggregate + write
     // -----------------------------------------------------------------------
     // Fixed CI seed: 0xC0DEDB.
-    let report = aggregate(&records, 0x00C0_DEDB);
+    let mut report = aggregate(&records, 0x00C0_DEDB);
+    // Stamp the pre-registration hash so `gate eval` accepts this report as
+    // produced under a registered config (recall@k/tokens stay bit-identical).
+    report.gate_config_hash = cfg.gate_config_hash.clone();
     write_json(&report, out_dir).map_err(BenchError::Io)?;
 
     Ok(report)

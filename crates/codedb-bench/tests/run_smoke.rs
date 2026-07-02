@@ -152,6 +152,8 @@ fn make_run_cfg(repo: &std::path::Path) -> RunConfig {
         // Short timeout: the mock editor returns an empty/malformed patch so
         // `git apply` fails instantly; `cargo test` is never invoked.
         test_timeout: Duration::from_secs(30),
+        gate_config_hash: None,
+        gate_task_ids: None,
     }
 }
 

@@ -357,10 +357,17 @@ enum BenchCmd {
         /// `cargo test` timeout in seconds per seed.
         #[arg(long, default_value_t = 120)]
         test_timeout_secs: u64,
-        /// Max turns for the multi-step agentic editor (0 = single-shot).
-        /// Only effective with `--editor azure`.
+        /// Multi-step agentic editor turn ceiling (0 = single-shot). A SAFETY
+        /// ceiling, not a fixed count: the loop ends early once tests pass or the
+        /// model stalls, so the model decides when it is finished. Only effective
+        /// with `--editor azure`.
         #[arg(long, default_value_t = 0)]
         agentic: u32,
+        /// Path to a pre-registered `v1-gate-config.json`. When set, its BLAKE3
+        /// hash is stamped into the report so `gate eval` admits it, and the run's
+        /// `--budget` must match the config's `token_budget` (guards divergence).
+        #[arg(long)]
+        gate_config: Option<PathBuf>,
     },
 }
 
@@ -595,6 +602,7 @@ fn main() -> anyhow::Result<()> {
                 seeds,
                 test_timeout_secs,
                 agentic,
+                gate_config,
             } => {
                 // Parse --tasks: "all" → 10_000, otherwise parse as usize.
                 let max_tasks: usize = if tasks.eq_ignore_ascii_case("all") {
@@ -605,12 +613,46 @@ fn main() -> anyhow::Result<()> {
                     })?
                 };
 
+                // Pre-registration: if a gate config is given, load it, enforce the
+                // held-out/gate split, and stamp its hash into the report so the run
+                // is admissible to `gate eval`. The run budget must match the pinned
+                // token_budget so the report can't diverge from what was registered.
+                #[allow(clippy::type_complexity)]
+                let (gate_config_hash, gate_task_ids): (
+                    Option<String>,
+                    Option<std::collections::BTreeSet<String>>,
+                ) = match &gate_config {
+                    None => (None, None),
+                    Some(path) => {
+                        let bytes = std::fs::read(path).with_context(|| {
+                            format!("reading --gate-config {}", path.display())
+                        })?;
+                        let gc: GateConfig = serde_json::from_slice(&bytes).with_context(|| {
+                            format!("parsing --gate-config {}", path.display())
+                        })?;
+                        assert_split_honored(&gc)
+                            .map_err(|e| anyhow::anyhow!("--gate-config split invalid: {e}"))?;
+                        if gc.token_budget != budget {
+                            anyhow::bail!(
+                                "--budget {budget} does not match gate config token_budget {}",
+                                gc.token_budget
+                            );
+                        }
+                        (
+                            Some(codedb_bench::gate::config_hash(&gc).to_string()),
+                            Some(gc.gate_task_ids.clone()),
+                        )
+                    }
+                };
+
                 let cfg = RunConfig {
                     repo: repo.clone(),
                     max_tasks,
                     budget,
                     seeds,
                     test_timeout: Duration::from_secs(test_timeout_secs),
+                    gate_config_hash,
+                    gate_task_ids,
                 };
 
                 // Resolve editor + run. `&azure_editor` is borrowed only inside the

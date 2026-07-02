@@ -430,8 +430,11 @@ pub fn parse_search_replace(s: &str) -> Vec<SrBlock> {
             }
 
             // Collect search text: lines from (i+1) up to the `=======` separator.
+            // Trim the separator line: gpt-4o often appends Markdown hard-break
+            // trailing whitespace (`=======  `), which must still be recognized
+            // (matching the trimmed `<<<<<<< SEARCH` / `>>>>>>> REPLACE` checks).
             let search_start = i + 1;
-            let sep_idx = match (search_start..n).find(|&k| lines[k] == "=======") {
+            let sep_idx = match (search_start..n).find(|&k| lines[k].trim() == "=======") {
                 Some(k) => k,
                 None => {
                     i += 1;
@@ -451,8 +454,21 @@ pub fn parse_search_replace(s: &str) -> Vec<SrBlock> {
                 }
             };
 
-            let search = lines[search_start..sep_idx].join("\n");
-            let replace = lines[replace_start..end_idx].join("\n");
+            // Strip trailing whitespace from each content line. gpt-4o emits
+            // Markdown hard-break trailing double-spaces on every line; if left in
+            // the SEARCH text, the exact substring match against rustfmt-clean
+            // (trailing-whitespace-free) source fails and the edit is lost. Leading
+            // whitespace (indentation) is preserved — only the trailing run is cut.
+            let search = lines[search_start..sep_idx]
+                .iter()
+                .map(|l| l.trim_end())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let replace = lines[replace_start..end_idx]
+                .iter()
+                .map(|l| l.trim_end())
+                .collect::<Vec<_>>()
+                .join("\n");
 
             blocks.push(SrBlock {
                 path,
@@ -731,6 +747,26 @@ pub fn answer() -> u32 { 42 }
         let s = "<<<<<<< SEARCH\nold\n=======\nnew\n>>>>>>> REPLACE\n";
         let blocks = parse_search_replace(s);
         assert!(blocks.is_empty(), "block without path must be skipped");
+    }
+
+    #[test]
+    fn parse_block_with_trailing_whitespace_on_every_line() {
+        // gpt-4o frequently emits Markdown "hard break" trailing DOUBLE-SPACES on
+        // every line — including the `=======` separator and the SEARCH/REPLACE
+        // content. The parser must tolerate this: (a) trim the separator line, and
+        // (b) strip trailing whitespace from content lines so the SEARCH still
+        // matches rustfmt-clean (trailing-whitespace-free) source.
+        //
+        // Regression: the un-trimmed `lines[k] == "======="` check failed to find
+        // the separator, so the WHOLE block was silently dropped (`[action] NONE`)
+        // — this is exactly what sank tasks 5bdb0e24 and 6e8c0006 in the agentic
+        // benchmark, where the model had produced the correct edit.
+        let s = "Cargo.toml  \n<<<<<<< SEARCH  \nversion = \"1.0.102\"  \n=======  \nversion = \"1.0.103\"  \n>>>>>>> REPLACE  \n";
+        let blocks = parse_search_replace(s);
+        assert_eq!(blocks.len(), 1, "trailing-whitespace block must still parse");
+        assert_eq!(blocks[0].path, "Cargo.toml");
+        assert_eq!(blocks[0].search, "version = \"1.0.102\"");
+        assert_eq!(blocks[0].replace, "version = \"1.0.103\"");
     }
 
     // -----------------------------------------------------------------------

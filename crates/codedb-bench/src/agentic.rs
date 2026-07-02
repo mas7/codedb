@@ -14,6 +14,7 @@
 //! only in their *initial* context, so the comparison isolates which starting
 //! context gets the agent to a passing edit in fewer turns.
 
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -43,9 +44,15 @@ the new lines
 The first line is a bare relative path (no brackets/quotes). The SEARCH text must \
 match the CURRENT file content EXACTLY (whitespace-sensitive); copy it verbatim.
 
-After each edit the test suite runs and you receive the result. If tests fail, read \
-the output, revise, and continue. Stop once tests pass. Output ONLY READ lines or \
-SEARCH/REPLACE blocks — no other prose.";
+After each edit the test suite runs automatically and you receive the result. If \
+tests fail, read the output, revise, and continue. You decide how many turns you \
+need — the loop ends on its own once tests pass.
+
+Never resubmit an edit that already failed. If you are stuck on the current \
+(already-edited) code and cannot find a better fix from here, output a single line \
+RESET to discard ALL of your changes and start over from the original files.
+
+Output ONLY READ lines, SEARCH/REPLACE blocks, or a lone RESET — no other prose.";
 
 /// Maximum characters of `cargo test` output fed back to the model per turn.
 const MAX_FEEDBACK_CHARS: usize = 2000;
@@ -94,6 +101,51 @@ fn parse_read_requests(resp: &str) -> Vec<String> {
             }
         })
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Loop-control helpers (RESET + state fingerprint)
+// ---------------------------------------------------------------------------
+
+/// True if the model is asking to discard all edits and restart: a line that is
+/// exactly `RESET` (case-insensitive) with no SEARCH/REPLACE block present.
+fn is_reset_request(resp: &str) -> bool {
+    let has_block = resp.lines().any(|l| l.trim() == "<<<<<<< SEARCH");
+    !has_block && resp.lines().any(|l| l.trim().eq_ignore_ascii_case("RESET"))
+}
+
+/// Fingerprint the current on-disk content of every touched file.
+///
+/// Hashing the *resulting state* (not the SEARCH/REPLACE blocks) lets the loop
+/// detect a model that edits its way back to a state it has already tried and
+/// failed — even when the blocks that produced it differ (e.g. one turn reverts
+/// the previous turn). `touched` is the set of paths edited at least once.
+fn state_fingerprint(wt: &Path, touched: &BTreeSet<String>) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    for p in touched {
+        p.hash(&mut h);
+        match std::fs::read(wt.join(p)) {
+            Ok(bytes) => bytes.hash(&mut h),
+            Err(_) => 0u8.hash(&mut h),
+        }
+    }
+    h.finish()
+}
+
+/// Restore every tracked file in the worktree to its `parent_sha` (detached-HEAD)
+/// content, discarding all accumulated edits. The loop only ever edits existing
+/// tracked files, so `git reset --hard` (reset index + working tree to HEAD)
+/// fully reverts. Returns `true` on success.
+fn restore_worktree(wt: &Path) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(wt)
+        .args(["reset", "--hard"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
 }
 
 // ---------------------------------------------------------------------------
@@ -191,6 +243,13 @@ fn render_context(task_text: &str, items: &[SurfacedItem]) -> String {
 /// across turns.  Returns an [`EditOutcome`] (`passed` is `true` if `cargo test`
 /// passed on any turn; `applied` is `true` if any edit was ever applied).
 ///
+/// `max_turns` is a **safety ceiling**, not a fixed schedule. The model decides
+/// when it is finished: the loop ends early when tests pass, when the model emits
+/// `RESET`-then-stalls, or after `MAX_STALL` consecutive non-progress turns
+/// (repeated unappliable edits, or oscillation back into a previously-failed
+/// state). This prevents the run-out-of-turns-while-looping failure mode while
+/// still bounding cost.
+///
 /// # Errors
 ///
 /// Returns [`BenchError`] only on git/worktree setup failure; model and
@@ -248,6 +307,21 @@ pub fn run_agentic_edit(
     let mut any_timed_out = false;
     let mut passed_final = false;
 
+    // Loop-control state. `max_turns` is a SAFETY CEILING, not a fixed schedule:
+    // the loop ends as soon as tests pass, or the model stalls (`MAX_STALL`
+    // consecutive turns with no new testable progress), so the model effectively
+    // decides when it is finished.
+    //  - `touched`       = every file edited at least once (fingerprint domain).
+    //  - `failed_states` = fingerprints of edited-file states that already failed
+    //    tests, so the model cannot burn turns oscillating back into a known-bad
+    //    state (the exact failure mode seen in task 7fe62b51).
+    //  - `stall`         = consecutive non-progress turns; a genuinely new attempt
+    //    (READ, RESET, or a not-yet-seen failing state) resets it to 0.
+    const MAX_STALL: u32 = 2;
+    let mut touched: BTreeSet<String> = BTreeSet::new();
+    let mut failed_states: HashSet<u64> = HashSet::new();
+    let mut stall: u32 = 0;
+
     for turn in 0..max_turns.max(1) {
         let resp = editor.chat(&messages)?;
         tr.push_str(&format!(
@@ -261,8 +335,10 @@ pub fn run_agentic_edit(
         messages.push(("assistant".to_owned(), resp.clone()));
 
         // READ requests take priority: a turn that asks to read does not edit.
+        // Reading is progress (the model is gathering context), so reset stall.
         let reads = parse_read_requests(&resp);
         if !reads.is_empty() {
+            stall = 0;
             tr.push_str(&format!("[action] READ {reads:?}\n"));
             let mut reply = String::new();
             for path in &reads {
@@ -281,6 +357,25 @@ pub fn run_agentic_edit(
             continue;
         }
 
+        // RESET: discard all edits and restore the original files so the model can
+        // escape a hole it dug itself into. A deliberate restart counts as progress.
+        if is_reset_request(&resp) {
+            let ok = restore_worktree(&wt);
+            touched.clear();
+            stall = 0;
+            tr.push_str(&format!(
+                "[action] RESET — worktree restore {}\n",
+                if ok { "OK" } else { "FAILED" }
+            ));
+            messages.push((
+                "user".to_owned(),
+                "All changes discarded; every file is back to its original content. \
+                 Take a different approach from here."
+                    .to_owned(),
+            ));
+            continue;
+        }
+
         let blocks = parse_search_replace(&resp);
         if blocks.is_empty() {
             tr.push_str("[action] NONE (no READ request, no SEARCH/REPLACE block) — stopping\n");
@@ -292,6 +387,7 @@ pub fn run_agentic_edit(
         for b in &blocks {
             if apply_block(&wt, &b.path, &b.search, &b.replace) {
                 any_applied = true;
+                touched.insert(b.path.clone());
                 tr.push_str(&format!("[apply] {} OK\n", b.path));
             } else {
                 not_found.push(b.path.clone());
@@ -300,7 +396,12 @@ pub fn run_agentic_edit(
         }
 
         if !not_found.is_empty() {
+            stall += 1;
             tr.push_str("[feedback] SEARCH not found; asked model to READ and retry\n");
+            if stall >= MAX_STALL {
+                tr.push_str("[stop] stalled (repeated unappliable edits)\n");
+                break;
+            }
             messages.push((
                 "user".to_owned(),
                 format!(
@@ -312,7 +413,27 @@ pub fn run_agentic_edit(
             continue;
         }
 
-        // All blocks applied — run the test suite.
+        // Loop-break: if these edits reproduce a state already tested-and-failed,
+        // do not waste a test run — require a substantially different tack or RESET.
+        let fp = state_fingerprint(&wt, &touched);
+        if failed_states.contains(&fp) {
+            stall += 1;
+            tr.push_str("[loop] edit reproduces a previously-failed state — not re-testing\n");
+            if stall >= MAX_STALL {
+                tr.push_str("[stop] stalled (oscillating into a previously-failed state)\n");
+                break;
+            }
+            messages.push((
+                "user".to_owned(),
+                "That edit reproduces a code state you already tried, whose tests failed. \
+                 Do NOT repeat it. Make a substantially different fix, or output RESET on \
+                 its own line to discard all changes and start over."
+                    .to_owned(),
+            ));
+            continue;
+        }
+
+        // A genuinely new state — run the test suite.
         let (passed, timed_out, tail) = run_cargo_test(&wt, timeout);
         if timed_out {
             any_timed_out = true;
@@ -329,9 +450,16 @@ pub fn run_agentic_edit(
             passed_final = true;
             break;
         }
+        // New failing state: record it (to catch later oscillation) and keep going.
+        // A new attempt is progress, so reset the stall counter.
+        failed_states.insert(fp);
+        stall = 0;
         messages.push((
             "user".to_owned(),
-            format!("Tests did not pass. Output:\n{tail}\n\nRevise and continue."),
+            format!(
+                "Tests did not pass. Output:\n{tail}\n\nRevise and continue. If you are \
+                 stuck from here, output RESET on its own line to start over."
+            ),
         ));
     }
 
@@ -367,6 +495,42 @@ mod tests {
             parse_read_requests("READ: src/lib.rs\nREAD `src/a.rs`\nnot a read\nREAD: <src/b.rs>");
         assert_eq!(r, vec!["src/lib.rs", "src/a.rs", "src/b.rs"]);
         assert!(parse_read_requests("no reads here").is_empty());
+    }
+
+    #[test]
+    fn is_reset_request_recognizes_lone_reset() {
+        assert!(is_reset_request("RESET"));
+        assert!(is_reset_request("reset")); // case-insensitive
+        assert!(is_reset_request("I'm stuck.\nRESET\n"));
+        // A RESET alongside an actual edit block is NOT a reset (the edit wins).
+        assert!(!is_reset_request(
+            "RESET\nsrc/a.rs\n<<<<<<< SEARCH\nx\n=======\ny\n>>>>>>> REPLACE"
+        ));
+        assert!(!is_reset_request("READ: src/a.rs"));
+        assert!(!is_reset_request("no control token here"));
+    }
+
+    #[test]
+    fn state_fingerprint_distinguishes_states() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let wt = tmp.path();
+        std::fs::write(wt.join("a.rs"), "fn a() {}\n").expect("write a");
+        let mut touched = BTreeSet::new();
+        touched.insert("a.rs".to_owned());
+
+        let fp1 = state_fingerprint(wt, &touched);
+        // Same content → same fingerprint (deterministic).
+        assert_eq!(fp1, state_fingerprint(wt, &touched));
+
+        // Different content → different fingerprint.
+        std::fs::write(wt.join("a.rs"), "fn a() { 1 }\n").expect("rewrite a");
+        let fp2 = state_fingerprint(wt, &touched);
+        assert_ne!(fp1, fp2);
+
+        // Restoring the original content reproduces the original fingerprint —
+        // this is exactly how oscillation back to a failed state is detected.
+        std::fs::write(wt.join("a.rs"), "fn a() {}\n").expect("restore a");
+        assert_eq!(fp1, state_fingerprint(wt, &touched));
     }
 
     #[test]
