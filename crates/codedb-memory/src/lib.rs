@@ -15,6 +15,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+pub mod belief;
 pub mod change_fact;
 pub mod change_graph;
 pub mod cochange;
