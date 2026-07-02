@@ -5,6 +5,7 @@
 pub mod advisory;
 pub mod beliefs;
 pub mod context;
+pub mod contracts;
 pub mod expand;
 pub mod frontier;
 pub mod pack;
