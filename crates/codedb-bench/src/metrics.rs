@@ -197,6 +197,29 @@ pub fn connection_surfaced(
 }
 
 // ---------------------------------------------------------------------------
+// frontier_surfaced
+// ---------------------------------------------------------------------------
+
+/// Return `true` when the served blast-radius frontier surfaces at least one
+/// ground-truth-changed file that the whole-file baseline never read.
+///
+/// Deterministic (no editor): reads `packet.frontier`, `gt_files`, and the
+/// baseline's read set. This is the P1 kill-metric proxy — it measures whether
+/// serving the (un-budgeted) frontier exposes blast radius the cold baseline
+/// misses.
+#[must_use]
+pub fn frontier_surfaced(
+    packet: &ContextPacket,
+    gt_files: &BTreeSet<String>,
+    baseline_read_files: &BTreeSet<String>,
+) -> bool {
+    packet
+        .frontier
+        .iter()
+        .any(|fi| gt_files.contains(&fi.file) && !baseline_read_files.contains(&fi.file))
+}
+
+// ---------------------------------------------------------------------------
 // bootstrap_ci
 // ---------------------------------------------------------------------------
 
@@ -615,6 +638,55 @@ mod tests {
         let file_of = |_h: &Hash| -> Option<String> { Some("src/somewhere.rs".to_owned()) };
 
         assert!(!connection_surfaced(&packet, &file_of, &gt, &baseline));
+    }
+
+    // -----------------------------------------------------------------------
+    // frontier_surfaced
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn frontier_surfaced_true_when_gt_file_not_read_by_baseline() {
+        use codedb_context::frontier::{FrontierDirection, FrontierItem};
+
+        let mut packet = make_minimal_packet("src/z.rs", vec![]);
+        packet.frontier = vec![FrontierItem {
+            symbol: Hash::of(b"caller"),
+            name_path: "crate::a::caller".into(),
+            file: "src/a.rs".into(),
+            direction: FrontierDirection::Upstream,
+            depth: 1,
+            min_confidence: Confidence::Exact,
+            why: vec![EdgeStep {
+                from: Hash::of(b"target"),
+                kind: EdgeKind::Calls,
+                confidence: Confidence::Exact,
+            }],
+        }];
+
+        let gt: BTreeSet<String> = ["src/a.rs".to_owned()].into_iter().collect();
+        let baseline_read: BTreeSet<String> = ["src/b.rs".to_owned()].into_iter().collect();
+
+        assert!(frontier_surfaced(&packet, &gt, &baseline_read));
+    }
+
+    #[test]
+    fn frontier_surfaced_false_when_baseline_already_read_the_file() {
+        use codedb_context::frontier::{FrontierDirection, FrontierItem};
+
+        let mut packet = make_minimal_packet("src/z.rs", vec![]);
+        packet.frontier = vec![FrontierItem {
+            symbol: Hash::of(b"caller"),
+            name_path: "crate::a::caller".into(),
+            file: "src/a.rs".into(),
+            direction: FrontierDirection::Upstream,
+            depth: 1,
+            min_confidence: Confidence::Exact,
+            why: vec![],
+        }];
+        let gt: BTreeSet<String> = ["src/a.rs".to_owned()].into_iter().collect();
+        // Baseline DID read a.rs → not a "missed" file → false.
+        let baseline_read: BTreeSet<String> = ["src/a.rs".to_owned()].into_iter().collect();
+        assert!(!frontier_surfaced(&packet, &gt, &baseline_read));
     }
 
     // -----------------------------------------------------------------------
