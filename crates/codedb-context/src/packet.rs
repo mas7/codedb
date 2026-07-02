@@ -466,7 +466,10 @@ mod tests {
             est_tokens: 1,
         }];
         let json = serde_json::to_string(&p).expect("serialize");
-        assert!(json.contains("\"beliefs\""), "Some(beliefs) must add the key");
+        assert!(
+            json.contains("\"beliefs\""),
+            "Some(beliefs) must add the key"
+        );
         assert!(json.contains("TestVerified"));
     }
 }

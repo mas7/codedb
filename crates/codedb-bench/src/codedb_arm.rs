@@ -72,8 +72,13 @@ pub fn codedb_arm(
     // symbol) seeds nothing and surfaces nothing — while the baselines' content
     // grep always finds a hit. Feeding these through `explicit_symbols` levels the
     // doorway; CodeDB's structural expansion then runs from the same start.
-    let explicit_symbols =
-        crate::baseline::grep_seed_symbols(repo, parent_sha, &task.task_text, &snap, GREP_SEED_MAX)?;
+    let explicit_symbols = crate::baseline::grep_seed_symbols(
+        repo,
+        parent_sha,
+        &task.task_text,
+        &snap,
+        GREP_SEED_MAX,
+    )?;
 
     // Run context_for_task.
     let req = TaskRequest {

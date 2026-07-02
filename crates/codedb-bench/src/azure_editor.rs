@@ -763,7 +763,11 @@ pub fn answer() -> u32 { 42 }
         // benchmark, where the model had produced the correct edit.
         let s = "Cargo.toml  \n<<<<<<< SEARCH  \nversion = \"1.0.102\"  \n=======  \nversion = \"1.0.103\"  \n>>>>>>> REPLACE  \n";
         let blocks = parse_search_replace(s);
-        assert_eq!(blocks.len(), 1, "trailing-whitespace block must still parse");
+        assert_eq!(
+            blocks.len(),
+            1,
+            "trailing-whitespace block must still parse"
+        );
         assert_eq!(blocks[0].path, "Cargo.toml");
         assert_eq!(blocks[0].search, "version = \"1.0.102\"");
         assert_eq!(blocks[0].replace, "version = \"1.0.103\"");

@@ -629,12 +629,10 @@ fn main() -> anyhow::Result<()> {
                 ) = match &gate_config {
                     None => (None, None),
                     Some(path) => {
-                        let bytes = std::fs::read(path).with_context(|| {
-                            format!("reading --gate-config {}", path.display())
-                        })?;
-                        let gc: GateConfig = serde_json::from_slice(&bytes).with_context(|| {
-                            format!("parsing --gate-config {}", path.display())
-                        })?;
+                        let bytes = std::fs::read(path)
+                            .with_context(|| format!("reading --gate-config {}", path.display()))?;
+                        let gc: GateConfig = serde_json::from_slice(&bytes)
+                            .with_context(|| format!("parsing --gate-config {}", path.display()))?;
                         assert_split_honored(&gc)
                             .map_err(|e| anyhow::anyhow!("--gate-config split invalid: {e}"))?;
                         if gc.token_budget != budget {
