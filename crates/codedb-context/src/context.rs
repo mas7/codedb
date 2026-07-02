@@ -153,6 +153,19 @@ pub fn context_for_task(
     }
 
     // ------------------------------------------------------------------
+    // 6b. Contract frontier (only when a proposed change is supplied).
+    // ------------------------------------------------------------------
+    let contracts = match &req.proposed_change {
+        Some(change) => crate::contracts::contract_frontier(
+            &ix,
+            change,
+            crate::contracts::MAX_CONTRACT_DEPTH,
+            req.confidence_floor,
+        ),
+        None => Vec::new(),
+    };
+
+    // ------------------------------------------------------------------
     // 7. Assemble packet.
     // ------------------------------------------------------------------
     Ok(ContextPacket {
@@ -172,9 +185,9 @@ pub fn context_for_task(
         mem_used_tokens: packed.mem_used,
         beliefs: req.beliefs.clone(),
         frontier: front.items,
-        // Placeholder: the computed preserved/renegotiated contract frontier is
-        // assembled in Task 5. Absent from JSON while empty.
-        contracts: Vec::new(),
+        // The preserved/renegotiated contract frontier for `req.proposed_change`.
+        // Absent from JSON while empty (no proposed change).
+        contracts,
     })
 }
 
@@ -291,6 +304,60 @@ mod tests {
         assert!(
             !p_on.frontier.is_empty(),
             "want_frontier=true must populate the frontier for a fixture with edges"
+        );
+    }
+
+    /// A proposed signature change on `target` must surface the cross-file caller as
+    /// a Renegotiated upstream contract on the packet.
+    #[test]
+    fn frontier_served_on_packet_for_signature_change_of_target() {
+        use crate::contracts::{ChangeKind, ContractStatus, EditSite, FrontierDir, ProposedChange};
+        let (_tmp, os, root) = build_two_file_fixture();
+        let ix = Indexes::build(&os, root).expect("build");
+        let target = *ix
+            .by_name
+            .get("target")
+            .and_then(|v| v.first())
+            .expect("target id");
+
+        let req = TaskRequest {
+            proposed_change: Some(ProposedChange {
+                edit_sites: vec![EditSite {
+                    symbol: target,
+                    kind: ChangeKind::SignatureModified,
+                }],
+            }),
+            ..base_req()
+        };
+        let packet = context_for_task(&os, root, &req).expect("context_for_task");
+
+        // The cross-file caller (src/a.rs::caller) must appear as a Renegotiated upstream contract.
+        let up = packet.contracts.iter().find(|c| {
+            c.direction == FrontierDir::Upstream && c.relier_name_path.contains("caller")
+        });
+        assert!(
+            up.is_some(),
+            "cross-file caller must be an upstream contract; contracts={:?}",
+            packet
+                .contracts
+                .iter()
+                .map(|c| (&c.relier_name_path, c.status))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            up.expect("checked above").status,
+            ContractStatus::Renegotiated
+        );
+    }
+
+    /// No proposed change => no contracts section served.
+    #[test]
+    fn no_proposed_change_yields_empty_contracts() {
+        let (_tmp, os, root) = build_two_file_fixture();
+        let packet = context_for_task(&os, root, &base_req()).expect("context_for_task");
+        assert!(
+            packet.contracts.is_empty(),
+            "no proposed_change => no contracts served"
         );
     }
 

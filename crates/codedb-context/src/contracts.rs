@@ -543,7 +543,10 @@ mod tests {
         };
         let a = contract_frontier(&ix, &change, MAX_CONTRACT_DEPTH, Confidence::Textual);
         let b = contract_frontier(&ix, &change, MAX_CONTRACT_DEPTH, Confidence::Textual);
-        assert_eq!(a, b, "contract_frontier must be byte-deterministic across calls");
+        assert_eq!(
+            a, b,
+            "contract_frontier must be byte-deterministic across calls"
+        );
     }
 
     #[test]
