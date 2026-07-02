@@ -186,6 +186,7 @@ mod tests {
             memory: vec![],
             mem_used_tokens: 0,
             beliefs: vec![],
+            frontier: vec![],
         }
     }
 

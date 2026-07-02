@@ -240,6 +240,7 @@ fn make_sim_packet(
         memory: vec![],
         mem_used_tokens: 0,
         beliefs: vec![],
+        frontier: vec![],
     };
 
     (packet, packet_inputs)

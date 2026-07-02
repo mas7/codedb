@@ -888,6 +888,7 @@ fn main() -> anyhow::Result<()> {
                 memory: vec![],
                 mem_used_tokens: 0,
                 beliefs: vec![],
+                frontier: vec![],
             };
 
             // Minimal lineage: just the tool chain.

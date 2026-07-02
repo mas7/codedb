@@ -133,6 +133,8 @@ pub enum FlagKind {
     AmbiguousResolution,
     /// The token budget was exhausted; some items were dropped.
     BudgetTruncated,
+    /// The blast-radius frontier hit its global item cap; some symbols suppressed.
+    FrontierTruncated,
 }
 
 /// One diagnostic flag attached to a [`ContextPacket`].
@@ -192,6 +194,15 @@ pub struct ContextPacket {
     /// Empty (and absent from JSON) when no beliefs were served.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub beliefs: Vec<crate::beliefs::Belief>,
+    /// Blast-radius frontier: transitive inbound callers (Upstream) and outbound
+    /// dependencies (Downstream) of the edit-site seeds, with exact edges.
+    ///
+    /// Empty (and absent from JSON) unless [`TaskRequest::want_frontier`] was set.
+    /// Frontier items are structural metadata and do NOT count toward
+    /// `used_tokens` (like `seeds`/`flags`), so the `used <= budget` invariant is
+    /// unaffected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frontier: Vec<crate::frontier::FrontierItem>,
 }
 
 impl ContextPacket {
@@ -255,6 +266,7 @@ mod tests {
             memory: vec![],
             mem_used_tokens: 0,
             beliefs: vec![],
+            frontier: vec![],
         }
     }
 
@@ -309,6 +321,7 @@ mod tests {
             memory: vec![],
             mem_used_tokens: 0,
             beliefs: vec![],
+            frontier: vec![],
         };
 
         let json = serde_json::to_string_pretty(&p_with_none).expect("serialize");
@@ -475,5 +488,20 @@ mod tests {
             "Some(beliefs) must add the key"
         );
         assert!(json.contains("TestVerified"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Task 7: frontier section (serde-optional, byte-identical when empty)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn empty_frontier_produces_no_frontier_key() {
+        let mut p = minimal_packet();
+        p.frontier = vec![];
+        let json = serde_json::to_string_pretty(&p).expect("serialize");
+        assert!(
+            !json.contains("\"frontier\""),
+            "empty frontier must produce no 'frontier' key; got: {json}"
+        );
     }
 }

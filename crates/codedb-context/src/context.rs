@@ -10,6 +10,7 @@ use codedb_query::index::Indexes;
 use codedb_store::{Hash, ObjectStore, StoreError};
 
 use crate::expand::{expand, SkipReason, MAX_DEPTH, MAX_FRONTIER};
+use crate::frontier::{frontier, Frontier, FRONTIER_MAX_DEPTH, FRONTIER_MAX_ITEMS};
 use crate::pack::pack;
 use crate::packet::{ContextFlag, ContextPacket, FlagKind, TaskRequest};
 use crate::rank::rank;
@@ -63,6 +64,24 @@ pub fn context_for_task(
     let packed = pack(&ix, &scored, &seeds, req);
 
     // ------------------------------------------------------------------
+    // 5b. Blast-radius frontier (opt-in, metadata-only — no token cost).
+    // ------------------------------------------------------------------
+    let front = if req.want_frontier {
+        frontier(
+            &ix,
+            &seeds,
+            FRONTIER_MAX_DEPTH,
+            FRONTIER_MAX_ITEMS,
+            req.confidence_floor,
+        )
+    } else {
+        Frontier {
+            items: Vec::new(),
+            truncated: false,
+        }
+    };
+
+    // ------------------------------------------------------------------
     // 6. Flags.
     // ------------------------------------------------------------------
     let mut flags: Vec<ContextFlag> = Vec::new();
@@ -97,6 +116,15 @@ pub fn context_for_task(
                 "frontier_truncated={} packed.truncated={} dropped={}",
                 exp.frontier_truncated, packed.truncated, packed.dropped,
             ),
+            related: None,
+        });
+    }
+
+    // Blast-radius frontier truncation flag (global item cap fired).
+    if front.truncated {
+        flags.push(ContextFlag {
+            kind: FlagKind::FrontierTruncated,
+            detail: format!("frontier truncated at {FRONTIER_MAX_ITEMS} items"),
             related: None,
         });
     }
@@ -143,6 +171,7 @@ pub fn context_for_task(
         memory: packed.memory,
         mem_used_tokens: packed.mem_used,
         beliefs: req.beliefs.clone(),
+        frontier: front.items,
     })
 }
 
@@ -232,6 +261,33 @@ mod tests {
             want_frontier: false,
             beliefs: vec![],
         }
+    }
+
+    /// want_frontier=false → no frontier section; want_frontier=true → populated.
+    #[test]
+    fn want_frontier_toggles_the_section() {
+        let (_tmp, os, root) = build_two_file_fixture();
+
+        let off = TaskRequest {
+            want_frontier: false,
+            ..base_req()
+        };
+        let on = TaskRequest {
+            want_frontier: true,
+            ..base_req()
+        };
+
+        let p_off = context_for_task(&os, root, &off).expect("off");
+        let p_on = context_for_task(&os, root, &on).expect("on");
+
+        assert!(
+            p_off.frontier.is_empty(),
+            "want_frontier=false must leave frontier empty"
+        );
+        assert!(
+            !p_on.frontier.is_empty(),
+            "want_frontier=true must populate the frontier for a fixture with edges"
+        );
     }
 
     /// THE golden cross-file test: `caller` from `src/a.rs` must appear in the packet

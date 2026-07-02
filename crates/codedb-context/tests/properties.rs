@@ -254,6 +254,32 @@ fn determinism() {
     );
 }
 
+/// A frontier-enabled packet must serialize byte-identically across calls.
+#[test]
+fn frontier_packet_json_is_deterministic() {
+    let (_tmp, os, root) = build_two_file_fixture();
+    let req = TaskRequest {
+        text: "fix the target connection".to_owned(),
+        cursor: None,
+        explicit_symbols: vec!["target".to_owned()],
+        token_budget: 4000,
+        confidence_floor: Confidence::Textual,
+        memory_budget: None,
+        advisory_candidates: vec![],
+        memory_fragments: vec![],
+        reclaim_mem: false,
+        want_frontier: true,
+        beliefs: vec![],
+    };
+    let a = context_for_task(&os, root, &req).expect("a");
+    let b = context_for_task(&os, root, &req).expect("b");
+    assert_eq!(
+        serde_json::to_string(&a).expect("ja"),
+        serde_json::to_string(&b).expect("jb"),
+        "frontier-enabled packet JSON must be byte-identical across calls"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 3. floor_monotonicity
 // ---------------------------------------------------------------------------

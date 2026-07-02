@@ -245,6 +245,7 @@ mod tests {
             memory: vec![],
             mem_used_tokens: 0,
             beliefs: vec![],
+            frontier: vec![],
         }
     }
 
@@ -386,6 +387,7 @@ mod tests {
             memory: vec![],
             mem_used_tokens: 0,
             beliefs: vec![],
+            frontier: vec![],
         };
 
         let current_view = make_view(&[]);

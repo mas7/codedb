@@ -130,6 +130,7 @@ fn make_packet(files: &[(&str, &[u8])]) -> ContextPacket {
         memory: vec![],
         mem_used_tokens: 0,
         beliefs: vec![],
+        frontier: vec![],
     }
 }
 
