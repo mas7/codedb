@@ -228,6 +228,18 @@ pub fn frontier(
         &mut items,
     );
 
+    walk(
+        ix,
+        &seed_ids,
+        &ix.edges_out,
+        FrontierDirection::Downstream,
+        max_depth,
+        floor,
+        &mut remaining,
+        &mut truncated,
+        &mut items,
+    );
+
     sort_frontier(&mut items);
     Frontier { items, truncated }
 }
@@ -366,6 +378,56 @@ mod tests {
         assert!(
             up_caller.why.iter().any(|s| s.kind == EdgeKind::Calls),
             "upstream justification must include a Calls edge"
+        );
+    }
+
+    #[test]
+    fn downstream_contains_target_from_caller() {
+        let (_tmp, os, root) = build_two_file_fixture();
+        let ix = Indexes::build(&os, root).expect("build indexes");
+        let seed = seed_for(&ix, "caller");
+
+        let front = frontier(
+            &ix,
+            &[seed],
+            FRONTIER_MAX_DEPTH,
+            FRONTIER_MAX_ITEMS,
+            Confidence::Probable,
+        );
+
+        let down_target = front.items.iter().find(|fi| {
+            fi.direction == FrontierDirection::Downstream
+                && fi.name_path.contains("target")
+                && !fi.name_path.contains("caller")
+        });
+        assert!(
+            down_target.is_some(),
+            "target must appear as a Downstream frontier item; items: {:?}",
+            front
+                .items
+                .iter()
+                .map(|i| (&i.name_path, i.direction))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(down_target.expect("checked").file, "src/b.rs");
+    }
+
+    #[test]
+    fn seed_is_never_its_own_frontier_item() {
+        let (_tmp, os, root) = build_two_file_fixture();
+        let ix = Indexes::build(&os, root).expect("build indexes");
+        let seed = seed_for(&ix, "target");
+        let seed_id = seed.symbol;
+        let front = frontier(
+            &ix,
+            &[seed],
+            FRONTIER_MAX_DEPTH,
+            FRONTIER_MAX_ITEMS,
+            Confidence::Probable,
+        );
+        assert!(
+            front.items.iter().all(|fi| fi.symbol != seed_id),
+            "no frontier item may be the seed itself"
         );
     }
 }
