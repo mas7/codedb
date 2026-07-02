@@ -500,4 +500,41 @@ mod tests {
             "cap 0 with reachable neighbours must set truncated"
         );
     }
+
+    #[test]
+    fn every_step_meets_floor_and_min_confidence_is_the_weakest() {
+        let (_tmp, os, root) = build_two_file_fixture();
+        let ix = Indexes::build(&os, root).expect("build indexes");
+        let seed = seed_for(&ix, "target");
+
+        // Floor = Exact: no traversed edge may be below Exact.
+        let front = frontier(
+            &ix,
+            &[seed],
+            FRONTIER_MAX_DEPTH,
+            FRONTIER_MAX_ITEMS,
+            Confidence::Exact,
+        );
+        for fi in &front.items {
+            for step in &fi.why {
+                assert!(
+                    step.confidence >= Confidence::Exact,
+                    "floor=Exact leaked a {:?} edge into {}",
+                    step.confidence,
+                    fi.name_path
+                );
+            }
+            // min_confidence must equal the weakest edge on the path.
+            let weakest = fi
+                .why
+                .iter()
+                .map(|s| s.confidence)
+                .fold(Confidence::Exact, Confidence::min);
+            assert_eq!(
+                fi.min_confidence, weakest,
+                "min_confidence for {} must be the weakest edge ({:?}), got {:?}",
+                fi.name_path, weakest, fi.min_confidence
+            );
+        }
+    }
 }
