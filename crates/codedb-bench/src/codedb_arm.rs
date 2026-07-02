@@ -91,6 +91,7 @@ pub fn codedb_arm(
         advisory_candidates: vec![],
         memory_fragments: vec![],
         reclaim_mem: false,
+        want_frontier: false,
         beliefs: vec![],
     };
 

@@ -363,6 +363,7 @@ pub fn context_for_task_with_memory(
         advisory_candidates: advisory,
         memory_fragments: fragments,
         reclaim_mem: base_req.reclaim_mem,
+        want_frontier: base_req.want_frontier,
         beliefs: base_req.beliefs.clone(),
     };
 
@@ -768,6 +769,7 @@ mod tests {
             advisory_candidates: vec![],
             memory_fragments: vec![],
             reclaim_mem: false,
+            want_frontier: false,
             beliefs: vec![],
         };
 
@@ -910,6 +912,7 @@ mod tests {
             advisory_candidates: vec![],
             memory_fragments: vec![],
             reclaim_mem: false,
+            want_frontier: false,
             beliefs: vec![],
         };
 

@@ -33,6 +33,10 @@ pub struct TaskRequest {
     pub memory_fragments: Vec<crate::advisory::MemoryFragment>,
     /// When `true`, unused memory budget is reclaimed for code free-fill.
     pub reclaim_mem: bool,
+    /// When `true`, `context_for_task` computes and attaches the blast-radius
+    /// `frontier` section. `false` (the v1 default) leaves it empty and absent
+    /// from JSON, preserving byte-identity.
+    pub want_frontier: bool,
     /// Beliefs to carry on the resulting packet (built + freshness-stamped by
     /// `codedb-memory`).  Metadata-only in P0: they do not consume `token_budget`.
     pub beliefs: Vec<crate::beliefs::Belief>,

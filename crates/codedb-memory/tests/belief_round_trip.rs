@@ -135,6 +135,7 @@ fn belief_round_trips_write_anchor_serve_with_correct_tier_and_freshness() {
         advisory_candidates: vec![],
         memory_fragments: vec![],
         reclaim_mem: false,
+        want_frontier: false,
         beliefs: vec![],
     };
 
