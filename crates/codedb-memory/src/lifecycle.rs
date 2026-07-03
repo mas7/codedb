@@ -11,6 +11,7 @@ use codedb_view::effective::{resolve, EffectiveView};
 use codedb_view::layer::{DurableSnapshot, EditorOverlay, WorktreeOverlay};
 use codedb_view::version::{FileState, FileVersion, LayerKind, RepoPath};
 
+use crate::belief::Tier;
 use crate::change_fact::{AnchorStamp, Verification};
 
 /// Build a durable-only [`EffectiveView`] from a structural snapshot's file set,
@@ -92,6 +93,43 @@ pub fn belief_freshness(
     let view_v = view_vector_for(view, &inputs, ext, res);
     let mut lin = Lineage::empty();
     freshness(&fact_v, &view_v, &mut lin)
+}
+
+/// What the serve path should do with a belief.
+///
+/// The three outcomes fold the trust `Tier` against the fail-closed runtime
+/// [`Freshness`] verdict: fresh authority beliefs are served as fact, fresh
+/// advisory beliefs as a hint, and anything not fresh is withheld (never
+/// down-weighted).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServeDecision {
+    /// Serve as FACT (authority tier, `Current`): executor may skip re-derivation.
+    Authority,
+    /// Serve as HINT (advisory tier, `Current`): executor re-verifies.
+    Hint,
+    /// Withhold — not `Current` (fail-closed): re-derive once, then re-stamp.
+    Withheld,
+}
+
+/// Fold `(tier, freshness)` into a serve decision.
+///
+/// Fail-closed: any freshness other than [`Freshness::Current`] is
+/// [`ServeDecision::Withheld`] regardless of tier — a stale belief is served
+/// silent, not down-weighted. When `Current`, authority tiers
+/// ([`Tier::is_authority`], i.e. `Structure`/`TestVerified`) are served as
+/// [`ServeDecision::Authority`] and advisory tiers as [`ServeDecision::Hint`].
+///
+/// The stored terminal `Killed` short-circuit (R-4) is applied by the serve
+/// path before this fold; this function collapses only the runtime verdict.
+#[must_use]
+pub fn serve_decision(tier: Tier, fresh: Freshness) -> ServeDecision {
+    if fresh != Freshness::Current {
+        ServeDecision::Withheld
+    } else if tier.is_authority() {
+        ServeDecision::Authority
+    } else {
+        ServeDecision::Hint
+    }
 }
 
 #[cfg(test)]
@@ -257,5 +295,40 @@ mod tests {
         let v = verif(&[]); // fail-closed: no evidence
         let view = view_of(&[("src/a.rs", b"v1")]);
         assert_eq!(belief_freshness(&v, &view, tool(), tool()), Freshness::Unknown);
+    }
+
+    // -----------------------------------------------------------------------
+    // Task 6: serve_decision — tier × freshness → Authority / Hint / Withheld
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn serve_decision_maps_tier_and_freshness() {
+        use codedb_freshness::classify::Freshness::*;
+        // Authority tiers, fresh → served as FACT.
+        assert_eq!(
+            serve_decision(Tier::TestVerified, Current),
+            ServeDecision::Authority
+        );
+        assert_eq!(
+            serve_decision(Tier::Structure, Current),
+            ServeDecision::Authority
+        );
+        // Advisory tiers, fresh → served as HINT.
+        assert_eq!(
+            serve_decision(Tier::Corroborated, Current),
+            ServeDecision::Hint
+        );
+        assert_eq!(
+            serve_decision(Tier::LlmAsserted, Current),
+            ServeDecision::Hint
+        );
+        // Fail-closed: any non-Current freshness is WITHHELD regardless of tier.
+        for f in [Stale, Unknown, Orphaned, Conflicted, AheadOfView] {
+            assert_eq!(
+                serve_decision(Tier::TestVerified, f),
+                ServeDecision::Withheld
+            );
+            assert_eq!(serve_decision(Tier::LlmAsserted, f), ServeDecision::Withheld);
+        }
     }
 }
