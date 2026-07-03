@@ -813,8 +813,8 @@ mod tests {
         let contracts = vec![
             mk(b"a", ContractStatus::Renegotiated, Some(b"ta")), // guard fails ⇒ correct catch
             mk(b"b", ContractStatus::Preserved, Some(b"tb")),    // guard passes ⇒ safe firewall
-            mk(b"c", ContractStatus::Preserved, Some(b"tc")),    // guard FAILS ⇒ preserved violation!
-            mk(b"d", ContractStatus::Renegotiated, None),        // T0 ⇒ excluded from scoring
+            mk(b"c", ContractStatus::Preserved, Some(b"tc")), // guard FAILS ⇒ preserved violation!
+            mk(b"d", ContractStatus::Renegotiated, None),     // T0 ⇒ excluded from scoring
         ];
         let oracle = |t: &Hash| -> Option<bool> {
             if *t == Hash::of(b"ta") {
