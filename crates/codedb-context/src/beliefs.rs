@@ -25,7 +25,10 @@ pub enum BeliefKind {
 }
 
 /// Serve-shaped copy of the trust tier (`T0`..`T3`).
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// Ordered most-trusted-first (`Structure < TestVerified < Corroborated <
+/// LlmAsserted`) so a packet consumer can rank served beliefs by trust.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Tier {
     /// T0 STRUCTURE — served as fact.
     Structure,
@@ -35,6 +38,17 @@ pub enum Tier {
     Corroborated,
     /// T3 LLM-ASSERTED — served as hint.
     LlmAsserted,
+}
+
+impl Tier {
+    /// `true` for the authority tiers `Structure`/`TestVerified` (T0/T1): the
+    /// served belief may be treated as fact. `false` for the advisory tiers
+    /// `Corroborated`/`LlmAsserted` (T2/T3): treat the served belief as a hint
+    /// to re-verify. Mirrors `codedb_memory::belief::Tier::is_authority`.
+    #[must_use]
+    pub fn is_authority(self) -> bool {
+        matches!(self, Tier::Structure | Tier::TestVerified)
+    }
 }
 
 /// Serve-shaped copy of the freshness status.
@@ -86,5 +100,18 @@ mod tests {
         // Tier/status serialize by variant name (matches FreshnessTag precedent).
         assert!(json.contains("TestVerified"));
         assert!(json.contains("Fresh"));
+    }
+
+    #[test]
+    fn tier_authority_split_and_ord() {
+        // The trust ladder is actionable on the served fragment: T0/T1 authority,
+        // T2/T3 advisory, ordered most-trusted-first (`T0 < T1 < T2 < T3`).
+        assert!(Tier::Structure.is_authority());
+        assert!(Tier::TestVerified.is_authority());
+        assert!(!Tier::Corroborated.is_authority());
+        assert!(!Tier::LlmAsserted.is_authority());
+        assert!(Tier::Structure < Tier::TestVerified);
+        assert!(Tier::TestVerified < Tier::Corroborated);
+        assert!(Tier::Corroborated < Tier::LlmAsserted);
     }
 }

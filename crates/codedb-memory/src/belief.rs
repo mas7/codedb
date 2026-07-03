@@ -35,7 +35,7 @@ pub enum BeliefKind {
 /// `Structure`/`TestVerified` are AUTHORITY (served as fact; the executor skips
 /// re-derivation); `Corroborated`/`LlmAsserted` are ADVISORY (served as a hint;
 /// the executor re-verifies).
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Tier {
     /// T0 STRUCTURE: syntactic (AST) — cannot be wrong.
     Structure,
@@ -45,6 +45,20 @@ pub enum Tier {
     Corroborated,
     /// T3 LLM-ASSERTED: one model's guess, unverified.
     LlmAsserted,
+}
+
+impl Tier {
+    /// `true` for the authority tiers `Structure`/`TestVerified` (T0/T1): served
+    /// as fact, so the executor may skip re-derivation. `false` for the advisory
+    /// tiers `Corroborated`/`LlmAsserted` (T2/T3): served as a hint to re-verify.
+    ///
+    /// The T1/T2 boundary IS the authority/advisory line; combined with the
+    /// most-trusted-first `Ord` (`Structure < TestVerified < Corroborated <
+    /// LlmAsserted`) this is the trust ladder the serve path folds over.
+    #[must_use]
+    pub fn is_authority(self) -> bool {
+        matches!(self, Tier::Structure | Tier::TestVerified)
+    }
 }
 
 /// What binds a belief to code: symbols and/or an edge, plus an optional test.
@@ -268,5 +282,22 @@ mod tests {
             b_t3.belief_id, b_t1.belief_id,
             "belief_id must exclude tier/freshness/provenance"
         );
+    }
+
+    #[test]
+    fn tier_structure_and_testverified_are_authority() {
+        // T0/T1 are AUTHORITY (served as fact); T2/T3 are ADVISORY (served as hint).
+        assert!(Tier::Structure.is_authority());
+        assert!(Tier::TestVerified.is_authority());
+        assert!(!Tier::Corroborated.is_authority());
+        assert!(!Tier::LlmAsserted.is_authority());
+    }
+
+    #[test]
+    fn tier_ord_is_most_trusted_first() {
+        // `T0 < T1 < T2 < T3` (Structure most-trusted).
+        assert!(Tier::Structure < Tier::TestVerified);
+        assert!(Tier::TestVerified < Tier::Corroborated);
+        assert!(Tier::Corroborated < Tier::LlmAsserted);
     }
 }
