@@ -565,6 +565,7 @@ pub fn run_storyline_b<E: EditorModel>(
         verification: Verification {
             tests_passed: vec![line_end_hash],
             suite_status: SuiteStatus::AllGreen,
+            anchors_at_verify: vec![],
         },
     };
     let fc1 = vec![FileChange {

@@ -424,6 +424,7 @@ mod tests {
             verification: Verification {
                 tests_passed: vec![],
                 suite_status: SuiteStatus::AllGreen,
+                anchors_at_verify: vec![],
             },
         }
     }
@@ -722,6 +723,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             verification: Verification {
                 tests_passed: vec![],
                 suite_status: SuiteStatus::AllGreen,
+                anchors_at_verify: vec![],
             },
         };
 

@@ -168,6 +168,20 @@ pub enum SuiteStatus {
     NotRun,
 }
 
+/// A single anchor file's observed content hash when a belief was verified.
+///
+/// Recorded on [`Verification`] so a later freshness check can detect whether
+/// the anchor changed since the belief last held. Because it lives inside
+/// `reason` (excluded from `change_id`), it never affects idempotent
+/// re-ingestion.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct AnchorStamp {
+    /// Repo-relative path of the anchor file.
+    pub path: String,
+    /// BLAKE3 content hash of the anchor file at verification time.
+    pub content_hash: Hash,
+}
+
 /// Verification evidence attached to a reason.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Verification {
@@ -175,6 +189,11 @@ pub struct Verification {
     pub tests_passed: Vec<Hash>,
     /// Overall test-suite status at the time of the change.
     pub suite_status: SuiteStatus,
+    /// Content hashes of the belief's anchor files at verification time.
+    /// Empty for observed / non-belief changes. `serde(default)` keeps the
+    /// JSON/serde path forward-compatible.
+    #[serde(default)]
+    pub anchors_at_verify: Vec<AnchorStamp>,
 }
 
 /// The agent-supplied reason for a change.
@@ -407,12 +426,37 @@ mod tests {
             verification: Verification {
                 tests_passed: vec![Hash::of(b"test1")],
                 suite_status: SuiteStatus::AllGreen,
+                anchors_at_verify: vec![],
             },
         };
         let fact = make_fact(Some(reason), 0, 0);
         let raw = fact.to_raw().unwrap();
         let back = ChangeFact::from_raw(&raw).unwrap();
         assert_eq!(back, fact);
+    }
+
+    #[test]
+    fn verification_round_trips_with_anchor_stamp() {
+        let v = Verification {
+            tests_passed: vec![Hash::of(b"t")],
+            suite_status: SuiteStatus::AllGreen,
+            anchors_at_verify: vec![AnchorStamp {
+                path: "src/lib.rs".into(),
+                content_hash: Hash::of(b"blob-at-verify"),
+            }],
+        };
+        let bytes = postcard::to_stdvec(&v).expect("encode");
+        let back: Verification = postcard::from_bytes(&bytes).expect("decode");
+        assert_eq!(v, back);
+    }
+
+    #[test]
+    fn verification_json_without_stamp_deserializes_with_empty_stamp() {
+        // A JSON Verification with no anchors_at_verify key must still decode
+        // (serde default). NOTE: this covers the self-describing JSON path only.
+        let legacy = r#"{"tests_passed":[],"suite_status":"NotRun"}"#;
+        let v: Verification = serde_json::from_str(legacy).expect("json decode");
+        assert!(v.anchors_at_verify.is_empty());
     }
 
     #[test]
@@ -511,6 +555,7 @@ mod tests {
             verification: Verification {
                 tests_passed: vec![],
                 suite_status: SuiteStatus::AllGreen,
+                anchors_at_verify: vec![],
             },
         });
 

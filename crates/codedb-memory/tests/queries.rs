@@ -421,6 +421,7 @@ fn untraced_honesty_observed_plus_rich() {
         verification: Verification {
             tests_passed: vec![],
             suite_status: SuiteStatus::AllGreen,
+            anchors_at_verify: vec![],
         },
     };
     let rich_id =
@@ -508,6 +509,7 @@ fn freshness_lineage_stale_and_applies() {
             verification: Verification {
                 tests_passed: vec![],
                 suite_status: SuiteStatus::AllGreen,
+                anchors_at_verify: vec![],
             },
         }
     };

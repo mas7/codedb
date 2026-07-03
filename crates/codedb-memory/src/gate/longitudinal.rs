@@ -332,6 +332,7 @@ mod tests {
                     verification: Verification {
                         tests_passed: vec![],
                         suite_status: SuiteStatus::NotRun,
+                        anchors_at_verify: vec![],
                     },
                 }),
                 at: 1_000,

@@ -186,6 +186,7 @@ mod tests {
             verification: Verification {
                 tests_passed: vec![],
                 suite_status,
+                anchors_at_verify: vec![],
             },
         }
     }
