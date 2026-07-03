@@ -20,8 +20,18 @@ use codedb_context::packet::{ContextPacket, TaskRequest};
 use codedb_query::index::Indexes;
 use codedb_store::{Hash, ObjectStore, StoreError};
 
+use codedb_context::beliefs::Tier as BeliefTier;
+use codedb_freshness::classify::Freshness;
+use codedb_freshness::vector::VersionCoord;
+
+use crate::belief::Tier;
 use crate::change_fact::{Constraint, FileOrSymbol};
+use crate::edges::Target;
 use crate::freshness_bridge::ReasonFreshness;
+use crate::lifecycle::{
+    belief_freshness, effective_tier, is_killed, serve_decision, survived_changes,
+    view_from_indexes, ServeDecision,
+};
 use crate::queries::co_changed_with::co_changed_with;
 use crate::queries::lineage::lineage;
 use crate::view::MemoryView;
@@ -220,6 +230,7 @@ pub fn select_memory_fragments(
                     kind,
                     confidence: codedb_resolve::Confidence::Exact,
                     est_tokens: est,
+                    tier: None,
                 };
                 candidates.push((score, frag));
             };
@@ -295,6 +306,114 @@ pub fn select_memory_fragments(
 }
 
 // ---------------------------------------------------------------------------
+// select_belief_fragments (fresh-or-silent)
+// ---------------------------------------------------------------------------
+
+/// Project a derived trust [`Tier`] into the layer-clean serve-wire copy.
+fn to_belief_tier(t: Tier) -> BeliefTier {
+    match t {
+        Tier::Structure => BeliefTier::Structure,
+        Tier::TestVerified => BeliefTier::TestVerified,
+        Tier::Corroborated => BeliefTier::Corroborated,
+        Tier::LlmAsserted => BeliefTier::LlmAsserted,
+    }
+}
+
+/// Select belief fragments FRESH-OR-SILENT.
+///
+/// For each rich change touching a seed symbol (reached via `changed_by`, not the
+/// supersession-only `lineage`), re-derive the belief's freshness against the live
+/// view and its lifecycle tier, then:
+/// - WITHHOLD anything killed or not [`Freshness::Current`] (fail-closed — a stale
+///   belief is served silent, never down-weighted);
+/// - serve the rest as a [`MemoryFragment`] carrying the derived [`BeliefTier`].
+///
+/// `ext`/`res` are the extractor/resolver tool coordinates used to build the
+/// freshness vectors. `mem_budget` is the token sub-budget (greedy by score, with
+/// a deterministic `source_change` tie-break so seed order never leaks).
+/// `_now` is carried for signature parity; freshness is content-hash driven, never
+/// wall-clock.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn select_belief_fragments(
+    view: &MemoryView,
+    ix: &Indexes,
+    seed_symbols: &[Hash],
+    task_text: &str,
+    ext: VersionCoord,
+    res: VersionCoord,
+    mem_budget: u32,
+    _now: i64,
+) -> Vec<MemoryFragment> {
+    let live = view_from_indexes(ix);
+    let task_tokens: HashSet<String> = tokenize_lower(task_text).into_iter().collect();
+    let mut scored: Vec<(f32, MemoryFragment)> = Vec::new();
+
+    for &sym in seed_symbols {
+        for owner in view.changes_for_target(&Target::Symbol(sym)) {
+            let reason = match &owner.reason {
+                Some(r) => r,
+                None => continue,
+            };
+            // Fail-closed gates.
+            if is_killed(view, owner) {
+                continue;
+            }
+            let fresh = belief_freshness(&reason.verification, &live, ext.clone(), res.clone());
+            let has_test = matches!(
+                reason.verification.suite_status,
+                crate::change_fact::SuiteStatus::AllGreen
+            ) && !reason.verification.tests_passed.is_empty();
+            let tier = effective_tier(
+                if has_test {
+                    Tier::TestVerified
+                } else {
+                    Tier::LlmAsserted
+                },
+                survived_changes(view, owner),
+                has_test,
+            );
+            if serve_decision(tier, fresh) == ServeDecision::Withheld {
+                continue; // WITHHELD — never served as truth
+            }
+            debug_assert_eq!(fresh, Freshness::Current);
+
+            let text = format!("BELIEF ({tier:?}): {}", reason.intent);
+            let frag_tokens: HashSet<String> = tokenize_lower(&text).into_iter().collect();
+            let est = (text.len() as u32).div_ceil(4);
+            scored.push((
+                jaccard(&task_tokens, &frag_tokens),
+                MemoryFragment {
+                    text,
+                    source_change: owner.change_id.to_string(),
+                    freshness: FreshnessTag::Applies, // only Current beliefs reach here
+                    kind: FragKind::Intent,
+                    confidence: codedb_resolve::Confidence::Exact,
+                    est_tokens: est,
+                    tier: Some(to_belief_tier(tier)),
+                },
+            ));
+        }
+    }
+
+    // Score descending, deterministic `source_change` tie-break (no seed-order leak).
+    scored.sort_by(|(a_s, a_f), (b_s, b_f)| {
+        b_s.partial_cmp(a_s)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a_f.source_change.cmp(&b_f.source_change))
+    });
+    let mut used = 0u32;
+    let mut out = Vec::new();
+    for (_, f) in scored {
+        if used + f.est_tokens <= mem_budget {
+            used += f.est_tokens;
+            out.push(f);
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
 // context_for_task_with_memory
 // ---------------------------------------------------------------------------
 
@@ -319,35 +438,7 @@ pub fn context_for_task_with_memory(
     now: i64,
 ) -> Result<ContextPacket, StoreError> {
     let ix = Indexes::build(os, root)?;
-
-    // Resolve seed symbols → symbol hashes via by_name_path and by_name.
-    let seed_symbols: Vec<Hash> = base_req
-        .explicit_symbols
-        .iter()
-        .flat_map(|name| {
-            let by_path: &[Hash] = ix
-                .by_name_path
-                .get(name.as_str())
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let by_name: &[Hash] = ix
-                .by_name
-                .get(name.as_str())
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            by_path.iter().chain(by_name.iter()).copied()
-        })
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-
-    // Derive file hashes from seed symbols.
-    let seed_files: Vec<Hash> = seed_symbols
-        .iter()
-        .filter_map(|sym| ix.symbols.get(sym).map(|s| s.file))
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
+    let (seed_symbols, seed_files) = resolve_seeds(&ix, base_req);
 
     let advisory = build_advisory_candidates(view, &ix, &seed_files, &seed_symbols, k_cc, now);
     let fragments = select_memory_fragments(view, &seed_symbols, &base_req.text, mem_budget, now);
@@ -368,6 +459,99 @@ pub fn context_for_task_with_memory(
         proposed_change: base_req.proposed_change.clone(),
     };
 
+    context_for_task(os, root, &augmented_req)
+}
+
+/// Resolve `explicit_symbols` → (seed symbol hashes, seed file hashes).
+///
+/// Behaviour-identical to the inline block that previously lived in
+/// [`context_for_task_with_memory`]; extracted so the fresh-or-silent belief
+/// entry point resolves seeds the same way. Both output vectors are sorted so
+/// the resolution is deterministic (no `HashSet` iteration order leaks).
+fn resolve_seeds(ix: &Indexes, req: &TaskRequest) -> (Vec<Hash>, Vec<Hash>) {
+    let mut seed_symbols: Vec<Hash> = req
+        .explicit_symbols
+        .iter()
+        .flat_map(|name| {
+            let by_path: &[Hash] = ix
+                .by_name_path
+                .get(name.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let by_name: &[Hash] = ix
+                .by_name
+                .get(name.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            by_path.iter().chain(by_name.iter()).copied()
+        })
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    seed_symbols.sort_unstable();
+
+    let mut seed_files: Vec<Hash> = seed_symbols
+        .iter()
+        .filter_map(|sym| ix.symbols.get(sym).map(|s| s.file))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    seed_files.sort_unstable();
+
+    (seed_symbols, seed_files)
+}
+
+// ---------------------------------------------------------------------------
+// context_for_task_with_belief_fragments (fresh-or-silent belief serving)
+// ---------------------------------------------------------------------------
+
+/// Like [`context_for_task_with_memory`] but ALSO injects fresh-or-silent belief
+/// fragments derived from anchored change reasons ([`select_belief_fragments`]).
+///
+/// The legacy co-change / reason fragments are unchanged; belief fragments are
+/// appended and WITHHELD when stale (fail-closed, never down-weighted). When the
+/// view carries no rich belief facts this is byte-identical to
+/// [`context_for_task_with_memory`].
+///
+/// `ext`/`res` are the extractor/resolver tool coordinates used to re-derive
+/// freshness. `now` is a Unix timestamp (seconds), never wall-clock.
+///
+/// # Errors
+/// Returns [`StoreError`] if the structural store cannot be read.
+#[allow(clippy::too_many_arguments)]
+pub fn context_for_task_with_belief_fragments(
+    os: &ObjectStore,
+    root: Hash,
+    base_req: &TaskRequest,
+    view: &MemoryView,
+    mem_budget: u32,
+    k_cc: usize,
+    ext: VersionCoord,
+    res: VersionCoord,
+    now: i64,
+) -> Result<ContextPacket, StoreError> {
+    let ix = Indexes::build(os, root)?;
+    let (seed_symbols, seed_files) = resolve_seeds(&ix, base_req);
+    let advisory = build_advisory_candidates(view, &ix, &seed_files, &seed_symbols, k_cc, now);
+    let mut fragments =
+        select_memory_fragments(view, &seed_symbols, &base_req.text, mem_budget, now);
+    fragments.extend(select_belief_fragments(
+        view,
+        &ix,
+        &seed_symbols,
+        &base_req.text,
+        ext,
+        res,
+        mem_budget,
+        now,
+    ));
+
+    let augmented_req = TaskRequest {
+        memory_budget: Some(mem_budget),
+        advisory_candidates: advisory,
+        memory_fragments: fragments,
+        ..base_req.clone()
+    };
     context_for_task(os, root, &augmented_req)
 }
 
@@ -415,8 +599,8 @@ mod tests {
     use std::process::Command;
 
     use crate::change_fact::{
-        ChangeFact, Constraint, FileChange, FileOp, Provenance, Reason, SuiteStatus, SymbolChange,
-        SymbolChangeKind, Verification,
+        AnchorStamp, ChangeFact, Constraint, FileChange, FileOp, Provenance, Reason, SuiteStatus,
+        SymbolChange, SymbolChangeKind, Verification,
     };
     use crate::change_graph::{build_change_graph, persist_change_graph};
     use crate::store_log::append_change;
@@ -947,6 +1131,189 @@ mod tests {
             "fragment must reference guard_hash {}; got: {}",
             guard_hash,
             frag.text
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Task 9: fresh-or-silent belief serving — WITHHOLD stale, tag tier
+    // -----------------------------------------------------------------------
+
+    fn tool_coord() -> VersionCoord {
+        VersionCoord::Tool {
+            semver: "1.0.0".into(),
+            commit: "c".into(),
+        }
+    }
+
+    /// Build a rich `ChangeFact` anchored to `sym` whose reason stamps
+    /// `anchor_path` at `stamp` (so freshness re-derives against the live blob).
+    fn belief_fact(
+        sym: Hash,
+        intent: &str,
+        anchor_path: &str,
+        stamp: Hash,
+        commit: &str,
+        seq: u64,
+    ) -> ChangeFact {
+        let diff_blob = Hash::of(commit.as_bytes());
+        let files = vec![FileChange {
+            file: Hash::of(anchor_path.as_bytes()),
+            path: anchor_path.into(),
+            op: FileOp::Modified,
+            hunks: vec![],
+            churn: 0,
+        }];
+        let symbols = vec![SymbolChange {
+            symbol: sym,
+            name_path: "crate::record".into(),
+            kind: SymbolChangeKind::SignatureModified,
+            confidence: Confidence::Exact,
+        }];
+        let change_id = ChangeFact::compute_change_id(
+            &[],
+            &Some(commit.to_owned()),
+            &Hash::of(b"v"),
+            &files,
+            &symbols,
+            &diff_blob,
+        );
+        ChangeFact {
+            change_id,
+            parents: vec![],
+            commit: Some(commit.to_owned()),
+            at: seq as i64,
+            seq,
+            files,
+            symbols,
+            diff_blob,
+            input_version: Hash::of(b"v"),
+            reason: Some(Reason {
+                intent: intent.into(),
+                constraints: vec![],
+                verification: Verification {
+                    tests_passed: vec![],
+                    suite_status: SuiteStatus::AllGreen,
+                    anchors_at_verify: vec![AnchorStamp {
+                        path: anchor_path.into(),
+                        content_hash: stamp,
+                    }],
+                },
+            }),
+            provenance: Provenance::Observed,
+        }
+    }
+
+    #[test]
+    fn fresh_belief_is_served_stale_belief_is_withheld() {
+        let (_tmp, os, root, mem_os, mem_store_path, _base) = build_fixture();
+        let ix = Indexes::build(&os, root).expect("ix");
+        // Resolve UNAMBIGUOUSLY: `record` names BOTH `pub fn record()` (in
+        // src/record.rs) and `pub mod record;` (in src/lib.rs), so
+        // `by_name["record"]` holds two symbols in HashMap-unstable order.
+        // Picking `.first()` is order-dependent and would sometimes bind the
+        // module (whose file is src/lib.rs), making `fresh_blob` mismatch the
+        // stamp keyed to "src/record.rs" and non-deterministically withhold the
+        // fresh belief. Select the symbol that lives in src/record.rs so the
+        // kill-metric is deterministic (no HashMap order leaking).
+        let record_file = *ix
+            .path_to_file
+            .get("src/record.rs")
+            .expect("src/record.rs file id");
+        let record_sym = *ix
+            .by_name
+            .get("record")
+            .expect("record sym")
+            .iter()
+            .find(|s| ix.symbols.get(s).map(|sf| sf.file) == Some(record_file))
+            .expect("record sym in src/record.rs");
+        let fresh_blob = ix.files.get(&record_file).expect("ff").blob;
+
+        // FRESH belief: stamp == current blob of src/record.rs.
+        let fresh = belief_fact(
+            record_sym,
+            "keep record stable",
+            "src/record.rs",
+            fresh_blob,
+            "c-fresh",
+            1,
+        );
+        // STALE belief: same anchor path, mismatching stamp → belief_freshness != Current.
+        let stale = belief_fact(
+            record_sym,
+            "old record shape",
+            "src/record.rs",
+            Hash::of(b"OLD"),
+            "c-stale",
+            2,
+        );
+
+        // Two DISTINCT facts (distinct commit strings ⇒ distinct change_ids, since
+        // change_id excludes reason). append_and_reload rebuilds the change graph so
+        // changes_for_target(Symbol(record_sym)) reaches BOTH.
+        append_and_reload(&mem_store_path, &mem_os, &fresh);
+        let view = append_and_reload(&mem_store_path, &mem_os, &stale);
+
+        let frags = select_belief_fragments(
+            &view,
+            &ix,
+            &[record_sym],
+            "update record serialization",
+            tool_coord(),
+            tool_coord(),
+            4000,
+            3000,
+        );
+
+        assert!(
+            frags
+                .iter()
+                .any(|f| f.text.contains("keep record stable") && f.tier.is_some()),
+            "fresh belief must be served with a tier; got {:?}",
+            frags.iter().map(|f| f.text.as_str()).collect::<Vec<_>>()
+        );
+        assert!(
+            !frags.iter().any(|f| f.text.contains("old record shape")),
+            "STALE belief must be WITHHELD (not rendered as historical)"
+        );
+    }
+
+    #[test]
+    fn beliefs_entry_is_byte_identical_to_memory_entry_when_no_rich_facts() {
+        // build_fixture's MemoryView carries only observed co-change facts
+        // (reason = None), so select_belief_fragments yields nothing → the two
+        // entry points must agree byte-for-byte.
+        let (_tmp, os, root, _mem_os, _mem_store_path, base_view) = build_fixture();
+        let req = TaskRequest {
+            text: "record".into(),
+            cursor: None,
+            explicit_symbols: vec!["record".into()],
+            token_budget: 4000,
+            confidence_floor: Confidence::Unknown,
+            memory_budget: None,
+            advisory_candidates: vec![],
+            memory_fragments: vec![],
+            reclaim_mem: false,
+            want_frontier: false,
+            beliefs: vec![],
+            proposed_change: None,
+        };
+        let a = context_for_task_with_memory(&os, root, &req, &base_view, 600, 8, 0).expect("mem");
+        let b = context_for_task_with_belief_fragments(
+            &os,
+            root,
+            &req,
+            &base_view,
+            600,
+            8,
+            tool_coord(),
+            tool_coord(),
+            0,
+        )
+        .expect("beliefs");
+        assert_eq!(
+            serde_json::to_string(&a).expect("a"),
+            serde_json::to_string(&b).expect("b"),
+            "with no rich belief facts, the beliefs entry must be byte-identical to the memory entry"
         );
     }
 }

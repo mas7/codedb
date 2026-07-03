@@ -923,6 +923,7 @@ mod tests {
                 kind: FragKind::Invariant,
                 confidence: Confidence::Exact,
                 est_tokens: 10,
+                tier: None,
             }],
             ..req_no_frags.clone()
         };

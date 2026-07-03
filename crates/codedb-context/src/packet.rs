@@ -358,6 +358,7 @@ mod tests {
             kind: FragKind::Invariant,
             confidence: Confidence::Exact,
             est_tokens: 12,
+            tier: None,
         };
         let json = serde_json::to_string(&frag).expect("serialize");
         let back: MemoryFragment = serde_json::from_str(&json).expect("deserialize");

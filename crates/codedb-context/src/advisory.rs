@@ -74,4 +74,11 @@ pub struct MemoryFragment {
     pub confidence: Confidence,
     /// Estimated token cost (`chars.div_ceil(4)`).
     pub est_tokens: u32,
+    /// Trust tier when this fragment is a served belief (fresh-or-silent path);
+    /// `None` for legacy co-change / reason fragments.
+    ///
+    /// `skip_serializing_if` keeps an absent-by-default tier byte-identical with
+    /// pre-belief fragments (a `None` tier emits no JSON key).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<crate::beliefs::Tier>,
 }
