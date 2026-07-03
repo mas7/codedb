@@ -26,6 +26,7 @@ pub mod diff;
 pub mod edges;
 pub mod freshness_bridge;
 pub mod gate;
+pub mod lifecycle;
 pub mod mechanical;
 pub mod queries;
 pub mod reason_guard;
