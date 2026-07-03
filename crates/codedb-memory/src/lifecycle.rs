@@ -11,8 +11,11 @@ use codedb_view::effective::{resolve, EffectiveView};
 use codedb_view::layer::{DurableSnapshot, EditorOverlay, WorktreeOverlay};
 use codedb_view::version::{FileState, FileVersion, LayerKind, RepoPath};
 
+use std::collections::HashSet;
+
 use crate::belief::Tier;
-use crate::change_fact::{AnchorStamp, Verification};
+use crate::change_fact::{AnchorStamp, ChangeFact, Constraint, SuiteStatus, Verification};
+use crate::view::MemoryView;
 
 /// Build a durable-only [`EffectiveView`] from a structural snapshot's file set,
 /// keying each file's content hash to its `FileFact::blob`.
@@ -130,6 +133,89 @@ pub fn serve_decision(tier: Tier, fresh: Freshness) -> ServeDecision {
     } else {
         ServeDecision::Hint
     }
+}
+
+// ---------------------------------------------------------------------------
+// Promote / demote / kill transitions
+// ---------------------------------------------------------------------------
+
+/// `LlmAsserted` (T3) promotes to `Corroborated` (T2) after surviving this many
+/// intervening changes unviolated.
+pub const PROMOTE_N: u32 = 3;
+
+/// Derive the effective tier from the base tier and lifecycle evidence.
+///
+/// - `has_passing_test` (a green guard test covers the anchor) →
+///   [`Tier::TestVerified`] (T1): a passing test always wins.
+/// - else [`Tier::LlmAsserted`] (T3) → [`Tier::Corroborated`] (T2) once
+///   `survived_changes >= PROMOTE_N`.
+/// - every other tier is returned unchanged.
+///
+/// The tier is never stored; it is derived at serve time from the lifecycle
+/// evidence in the change log.
+#[must_use]
+pub fn effective_tier(base: Tier, survived_changes: u32, has_passing_test: bool) -> Tier {
+    if has_passing_test {
+        return Tier::TestVerified;
+    }
+    match base {
+        Tier::LlmAsserted if survived_changes >= PROMOTE_N => Tier::Corroborated,
+        t => t,
+    }
+}
+
+/// Count recorded changes after `owner` that did NOT touch any of the belief's
+/// anchor symbols (co-neighbourhood churn the belief survived unviolated).
+///
+/// A change that touches an anchor symbol is NOT counted — it either re-earns or
+/// invalidates the belief, so it cannot count toward passive corroboration.
+#[must_use]
+pub fn survived_changes(view: &MemoryView, owner: &ChangeFact) -> u32 {
+    let anchors: HashSet<Hash> = owner.symbols.iter().map(|s| s.symbol).collect();
+    view.facts
+        .values()
+        .filter(|f| f.seq > owner.seq)
+        .filter(|f| !f.symbols.iter().any(|s| anchors.contains(&s.symbol)))
+        .count() as u32
+}
+
+/// Guard-test hashes a belief is anchored to (from `tests_passed` +
+/// `Invariant.guard_test`).
+fn guard_tests(owner: &ChangeFact) -> Vec<Hash> {
+    let mut out = Vec::new();
+    if let Some(r) = &owner.reason {
+        out.extend(r.verification.tests_passed.iter().copied());
+        for c in &r.constraints {
+            if let Constraint::Invariant {
+                guard_test: Some(h),
+                ..
+            } = c
+            {
+                out.push(*h);
+            }
+        }
+    }
+    out
+}
+
+/// `true` iff a later recorded change reports one of the belief's guard tests
+/// as FAILED — the machine-checked KILL signal (evidence-driven, fail-closed).
+///
+/// A belief with no guard test cannot be killed this way (returns `false`); such
+/// beliefs are instead withheld by the runtime freshness verdict.
+#[must_use]
+pub fn is_killed(view: &MemoryView, owner: &ChangeFact) -> bool {
+    let guards = guard_tests(owner);
+    if guards.is_empty() {
+        return false;
+    }
+    view.facts.values().any(|f| {
+        f.seq > owner.seq
+            && matches!(&f.reason, Some(r)
+                if matches!(&r.verification.suite_status,
+                    SuiteStatus::PartialGreen { failed }
+                        if failed.iter().any(|h| guards.contains(h))))
+    })
 }
 
 #[cfg(test)]
@@ -270,14 +356,20 @@ mod tests {
     fn fresh_when_anchor_unchanged() {
         let v = verif(&[("src/a.rs", b"v1")]);
         let view = view_of(&[("src/a.rs", b"v1")]);
-        assert_eq!(belief_freshness(&v, &view, tool(), tool()), Freshness::Current);
+        assert_eq!(
+            belief_freshness(&v, &view, tool(), tool()),
+            Freshness::Current
+        );
     }
 
     #[test]
     fn not_current_when_anchor_content_changed() {
         let v = verif(&[("src/a.rs", b"v1")]);
         let view = view_of(&[("src/a.rs", b"v2")]); // edited
-        assert_ne!(belief_freshness(&v, &view, tool(), tool()), Freshness::Current);
+        assert_ne!(
+            belief_freshness(&v, &view, tool(), tool()),
+            Freshness::Current
+        );
     }
 
     #[test]
@@ -294,7 +386,10 @@ mod tests {
     fn unknown_when_no_stamp() {
         let v = verif(&[]); // fail-closed: no evidence
         let view = view_of(&[("src/a.rs", b"v1")]);
-        assert_eq!(belief_freshness(&v, &view, tool(), tool()), Freshness::Unknown);
+        assert_eq!(
+            belief_freshness(&v, &view, tool(), tool()),
+            Freshness::Unknown
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -328,7 +423,151 @@ mod tests {
                 serve_decision(Tier::TestVerified, f),
                 ServeDecision::Withheld
             );
-            assert_eq!(serve_decision(Tier::LlmAsserted, f), ServeDecision::Withheld);
+            assert_eq!(
+                serve_decision(Tier::LlmAsserted, f),
+                ServeDecision::Withheld
+            );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Task 7: promote / demote / kill transitions
+    // -----------------------------------------------------------------------
+
+    use crate::change_fact::{
+        ChangeFact, Constraint, FileChange, FileOp, Provenance, Reason, SuiteStatus, SymbolChange,
+        SymbolChangeKind, Verification,
+    };
+    use crate::change_graph::build_from_facts;
+    use crate::view::MemoryView;
+    use codedb_resolve::Confidence;
+    use std::collections::BTreeMap;
+
+    fn view_of_facts(facts: &[ChangeFact]) -> MemoryView {
+        let graph = build_from_facts(facts).expect("graph");
+        let mut map = BTreeMap::new();
+        let mut by_seq = Vec::new();
+        for f in facts {
+            map.insert(f.change_id, f.clone());
+            by_seq.push((f.seq, f.change_id));
+        }
+        by_seq.sort_by_key(|(s, _)| *s);
+        MemoryView {
+            graph,
+            facts: map,
+            by_seq: by_seq.into_iter().map(|(_, i)| i).collect(),
+        }
+    }
+
+    fn sym_fact(sym: Hash, seq: u64, kind: SymbolChangeKind, reason: Option<Reason>) -> ChangeFact {
+        let files = vec![FileChange {
+            file: Hash::of(b"f"),
+            path: "src/lib.rs".into(),
+            op: FileOp::Modified,
+            hunks: vec![],
+            churn: 0,
+        }];
+        let symbols = vec![SymbolChange {
+            symbol: sym,
+            name_path: "crate::foo".into(),
+            kind,
+            confidence: Confidence::Exact,
+        }];
+        let id = ChangeFact::compute_change_id(
+            &[],
+            &Some(format!("c{seq}")),
+            &Hash::of(b"v"),
+            &files,
+            &symbols,
+            &Hash::of(format!("d{seq}").as_bytes()),
+        );
+        ChangeFact {
+            change_id: id,
+            parents: vec![],
+            commit: Some(format!("c{seq}")),
+            at: seq as i64,
+            seq,
+            files,
+            symbols,
+            diff_blob: Hash::of(format!("d{seq}").as_bytes()),
+            input_version: Hash::of(b"v"),
+            reason,
+            provenance: Provenance::Observed,
+        }
+    }
+
+    #[test]
+    fn effective_tier_promotes_t3_to_t2_after_promote_n_survivals() {
+        assert_eq!(
+            effective_tier(Tier::LlmAsserted, PROMOTE_N - 1, false),
+            Tier::LlmAsserted
+        );
+        assert_eq!(
+            effective_tier(Tier::LlmAsserted, PROMOTE_N, false),
+            Tier::Corroborated
+        );
+        // A passing guard test always wins → T1 (TestVerified).
+        assert_eq!(
+            effective_tier(Tier::LlmAsserted, 0, true),
+            Tier::TestVerified
+        );
+    }
+
+    #[test]
+    fn survived_changes_counts_later_non_anchor_changes() {
+        let sym = Hash::of(b"S");
+        let owner = sym_fact(sym, 0, SymbolChangeKind::Added, None);
+        let other = sym_fact(Hash::of(b"OTHER"), 1, SymbolChangeKind::BodyModified, None); // different symbol
+        let touches_anchor = sym_fact(sym, 2, SymbolChangeKind::BodyModified, None); // same symbol
+        let view = view_of_facts(&[owner.clone(), other, touches_anchor]);
+        assert_eq!(
+            survived_changes(&view, &owner),
+            1,
+            "only the non-anchor change counts"
+        );
+    }
+
+    #[test]
+    fn is_killed_when_later_change_reports_guard_test_failed() {
+        let sym = Hash::of(b"S");
+        let guard = Hash::of(b"guard-test");
+        let owner = sym_fact(
+            sym,
+            0,
+            SymbolChangeKind::Added,
+            Some(Reason {
+                intent: "keep invariant".into(),
+                constraints: vec![Constraint::Invariant {
+                    statement: "x".into(),
+                    guard_test: Some(guard),
+                }],
+                verification: Verification {
+                    tests_passed: vec![guard],
+                    suite_status: SuiteStatus::AllGreen,
+                    anchors_at_verify: vec![],
+                },
+            }),
+        );
+        let breaker = sym_fact(
+            sym,
+            1,
+            SymbolChangeKind::BodyModified,
+            Some(Reason {
+                intent: "break it".into(),
+                constraints: vec![],
+                verification: Verification {
+                    tests_passed: vec![],
+                    suite_status: SuiteStatus::PartialGreen {
+                        failed: vec![guard],
+                    },
+                    anchors_at_verify: vec![],
+                },
+            }),
+        );
+        let view = view_of_facts(&[owner.clone(), breaker]);
+        assert!(is_killed(&view, &owner));
+        // No red guard → not killed.
+        let clean = view_of_facts(std::slice::from_ref(&owner));
+        assert!(!is_killed(&clean, &owner));
     }
 }
