@@ -22,6 +22,7 @@ pub mod change_fact;
 pub mod change_graph;
 pub mod cochange;
 pub mod context_memory;
+pub mod deposit;
 pub mod diff;
 pub mod edges;
 pub mod freshness_bridge;
