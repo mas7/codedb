@@ -1,15 +1,17 @@
 //! P3 belief freshness lifecycle: fail-closed per-anchor freshness over the v2
 //! lattice, tier-aware serve decisions, and promote/demote/kill transitions.
 
+use codedb_freshness::classify::{freshness, Freshness};
+use codedb_freshness::lineage::Lineage;
 use codedb_freshness::vector::{VersionCoord, VersionVector};
-use codedb_freshness::view_vector::fact_vector_of_edge;
+use codedb_freshness::view_vector::{fact_vector_of_edge, file_inputs_of, view_vector_for};
 use codedb_query::index::Indexes;
 use codedb_store::Hash;
 use codedb_view::effective::{resolve, EffectiveView};
 use codedb_view::layer::{DurableSnapshot, EditorOverlay, WorktreeOverlay};
 use codedb_view::version::{FileState, FileVersion, LayerKind, RepoPath};
 
-use crate::change_fact::AnchorStamp;
+use crate::change_fact::{AnchorStamp, Verification};
 
 /// Build a durable-only [`EffectiveView`] from a structural snapshot's file set,
 /// keying each file's content hash to its `FileFact::blob`.
@@ -66,6 +68,30 @@ pub fn belief_vector(
 ) -> VersionVector {
     // Cross-file semantics on purpose (fact_vector_of_edge keys every file).
     fact_vector_of_edge(&stamp_file_versions(anchors), &[], ext, res)
+}
+
+/// Fail-closed freshness of a belief against the live view.
+///
+/// Returns [`Freshness::Current`] **iff** every anchor file still presents the
+/// exact content hash captured at verification. Any content change → non-`Current`
+/// (`Unknown` with a bare lineage, see the phase note), a deletion → `Orphaned`,
+/// no stamp → `Unknown`. All non-`Current` states are WITHHELD by the serve
+/// path (Task 6/9), so a stale belief is served-silent rather than down-weighted.
+#[must_use]
+pub fn belief_freshness(
+    verification: &Verification,
+    view: &EffectiveView,
+    ext: VersionCoord,
+    res: VersionCoord,
+) -> Freshness {
+    if verification.anchors_at_verify.is_empty() {
+        return Freshness::Unknown; // no evidence → fail closed
+    }
+    let fact_v = belief_vector(&verification.anchors_at_verify, ext.clone(), res.clone());
+    let inputs = file_inputs_of(&[&fact_v]);
+    let view_v = view_vector_for(view, &inputs, ext, res);
+    let mut lin = Lineage::empty();
+    freshness(&fact_v, &view_v, &mut lin)
 }
 
 #[cfg(test)]
@@ -158,5 +184,78 @@ mod tests {
         // fact_vector_of_edge always adds Extractor + Resolver (view_vector.rs:106-108).
         assert!(vv.entries.contains_key(&InputId::Extractor));
         assert!(vv.entries.contains_key(&InputId::Resolver));
+    }
+
+    // -----------------------------------------------------------------------
+    // Task 5: belief_freshness — the fail-closed six-state verdict
+    // -----------------------------------------------------------------------
+
+    use codedb_freshness::classify::Freshness;
+    use codedb_freshness::vector::VersionCoord;
+    use codedb_view::effective::resolve;
+    use codedb_view::layer::{DurableSnapshot, EditorOverlay, WorktreeOverlay};
+
+    fn tool() -> VersionCoord {
+        VersionCoord::Tool {
+            semver: "1.0.0".into(),
+            commit: "c".into(),
+        }
+    }
+
+    fn view_of(files: &[(&str, &[u8])]) -> codedb_view::effective::EffectiveView {
+        let list: Vec<_> = files
+            .iter()
+            .map(|(p, c)| (RepoPath::new(*p), Hash::of(c)))
+            .collect();
+        resolve(
+            &DurableSnapshot::from_files(Hash::of(b"snap"), list),
+            &WorktreeOverlay::default(),
+            &EditorOverlay::default(),
+        )
+    }
+
+    fn verif(anchors: &[(&str, &[u8])]) -> crate::change_fact::Verification {
+        crate::change_fact::Verification {
+            tests_passed: vec![],
+            suite_status: crate::change_fact::SuiteStatus::AllGreen,
+            anchors_at_verify: anchors
+                .iter()
+                .map(|(p, c)| crate::change_fact::AnchorStamp {
+                    path: (*p).into(),
+                    content_hash: Hash::of(c),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn fresh_when_anchor_unchanged() {
+        let v = verif(&[("src/a.rs", b"v1")]);
+        let view = view_of(&[("src/a.rs", b"v1")]);
+        assert_eq!(belief_freshness(&v, &view, tool(), tool()), Freshness::Current);
+    }
+
+    #[test]
+    fn not_current_when_anchor_content_changed() {
+        let v = verif(&[("src/a.rs", b"v1")]);
+        let view = view_of(&[("src/a.rs", b"v2")]); // edited
+        assert_ne!(belief_freshness(&v, &view, tool(), tool()), Freshness::Current);
+    }
+
+    #[test]
+    fn orphaned_when_anchor_deleted() {
+        let v = verif(&[("src/a.rs", b"v1")]);
+        let view = view_of(&[]); // file absent → tombstoned
+        assert_eq!(
+            belief_freshness(&v, &view, tool(), tool()),
+            Freshness::Orphaned
+        );
+    }
+
+    #[test]
+    fn unknown_when_no_stamp() {
+        let v = verif(&[]); // fail-closed: no evidence
+        let view = view_of(&[("src/a.rs", b"v1")]);
+        assert_eq!(belief_freshness(&v, &view, tool(), tool()), Freshness::Unknown);
     }
 }
