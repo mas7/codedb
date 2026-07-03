@@ -146,6 +146,78 @@ pub fn evaluate_v3_gate(m: &GateInputs, cfg: &GateConfig) -> (V3Verdict, Vec<Str
     (verdict, reasons)
 }
 
+/// Measurements for the P3 feedback+freshness gate.
+#[derive(Debug, Clone)]
+pub struct P3GateInputs {
+    /// Recall of b/c items on task N+1 SERVED from fresh beliefs (not grep),
+    /// after an intervening change in the touched area.
+    pub served_not_rederived: f64,
+    /// Without-belief control recall on the same task (baseline).
+    pub control_recall: f64,
+    /// Fraction of served beliefs that were stale (must be 0 — fail-closed).
+    pub stale_action_rate: f64,
+}
+
+/// Pre-registered P3 thresholds.
+#[derive(Debug, Clone)]
+pub struct P3GateConfig {
+    /// Minimum `served_not_rederived − control_recall`. Default 0.20.
+    pub served_lift_min: f64,
+    /// Maximum tolerated `stale_action_rate`. Default 0.0 (fail-closed).
+    pub stale_action_max: f64,
+}
+
+impl Default for P3GateConfig {
+    fn default() -> Self {
+        Self {
+            served_lift_min: 0.20,
+            stale_action_max: 0.0,
+        }
+    }
+}
+
+/// The P3 gate verdict.
+#[derive(Debug, Clone, PartialEq)]
+pub enum P3Verdict {
+    /// Served-not-re-derived lift met AND zero stale actions.
+    Pass,
+    /// Gate fails.
+    Fail {
+        /// Human-readable reason.
+        reason: String,
+    },
+}
+
+/// Evaluate the P3 gate: fail-closed on ANY stale action, then require the
+/// served-not-re-derived lift over the control arm.
+#[must_use]
+pub fn evaluate_p3_gate(m: &P3GateInputs, cfg: &P3GateConfig) -> (P3Verdict, Vec<String>) {
+    let mut reasons = Vec::new();
+    if m.stale_action_rate > cfg.stale_action_max {
+        reasons.push(format!(
+            "stale_action_rate {:.3} > max {:.3}",
+            m.stale_action_rate, cfg.stale_action_max
+        ));
+        return (
+            P3Verdict::Fail {
+                reason: "stale action leaked (fail-closed)".into(),
+            },
+            reasons,
+        );
+    }
+    let lift = m.served_not_rederived - m.control_recall;
+    reasons.push(format!("served lift {lift:.3} vs min {:.3}", cfg.served_lift_min));
+    if lift < cfg.served_lift_min {
+        return (
+            P3Verdict::Fail {
+                reason: "no served-not-rederived lift".into(),
+            },
+            reasons,
+        );
+    }
+    (P3Verdict::Pass, reasons)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,6 +285,48 @@ mod tests {
     fn pending_b_a_false() {
         let (v, _) = evaluate_v3_gate(&inputs(0.05, None, None, None), &cfg());
         assert_eq!(v, V3Verdict::PendingB { a_holds: false });
+    }
+
+    #[test]
+    fn p3_gate_fails_on_any_stale_action() {
+        let (v, _) = evaluate_p3_gate(
+            &P3GateInputs {
+                served_not_rederived: 0.9,
+                control_recall: 0.1,
+                stale_action_rate: 0.01,
+            },
+            &P3GateConfig::default(),
+        );
+        assert!(
+            matches!(v, P3Verdict::Fail { .. }),
+            "any stale action must fail the gate"
+        );
+    }
+
+    #[test]
+    fn p3_gate_fails_without_served_lift() {
+        let (v, _) = evaluate_p3_gate(
+            &P3GateInputs {
+                served_not_rederived: 0.25,
+                control_recall: 0.20,
+                stale_action_rate: 0.0,
+            },
+            &P3GateConfig::default(),
+        ); // lift 0.05 < 0.20
+        assert!(matches!(v, P3Verdict::Fail { .. }));
+    }
+
+    #[test]
+    fn p3_gate_passes_when_served_and_never_stale() {
+        let (v, _) = evaluate_p3_gate(
+            &P3GateInputs {
+                served_not_rederived: 0.9,
+                control_recall: 0.1,
+                stale_action_rate: 0.0,
+            },
+            &P3GateConfig::default(),
+        );
+        assert_eq!(v, P3Verdict::Pass);
     }
 
     #[test]

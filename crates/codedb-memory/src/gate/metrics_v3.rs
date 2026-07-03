@@ -1,5 +1,7 @@
 //! v3 gate metrics: recall@k, schema_recall_lift, and freshness distribution.
 
+use codedb_freshness::classify::Freshness;
+
 use crate::freshness_bridge::{reason_still_applies, ReasonFreshness};
 use crate::view::MemoryView;
 
@@ -24,6 +26,19 @@ pub fn recall_at_k(surfaced_files: &[String], truth_files: &[String]) -> f64 {
 #[must_use]
 pub fn schema_recall_lift(with_recall: f64, without_recall: f64) -> f64 {
     with_recall - without_recall
+}
+
+/// Fraction of served beliefs whose freshness was NOT `Current` — a stale action.
+///
+/// Fail-closed serving (Task 9) must keep this at `0.0`: a stale belief is
+/// WITHHELD, never served as truth. Empty input → `0.0`.
+#[must_use]
+pub fn stale_action_rate(served: &[Freshness]) -> f64 {
+    if served.is_empty() {
+        return 0.0;
+    }
+    let bad = served.iter().filter(|f| **f != Freshness::Current).count();
+    bad as f64 / served.len() as f64
 }
 
 /// Distribution of reason freshness across all facts in a [`MemoryView`].
@@ -163,6 +178,15 @@ mod tests {
     #[test]
     fn lift_negative() {
         assert!(schema_recall_lift(0.5, 0.8) < 0.0);
+    }
+
+    #[test]
+    fn stale_action_rate_is_zero_when_only_current_served() {
+        use codedb_freshness::classify::Freshness::*;
+        assert_eq!(stale_action_rate(&[Current, Current]), 0.0);
+        assert_eq!(stale_action_rate(&[]), 0.0);
+        assert!((stale_action_rate(&[Current, Stale]) - 0.5).abs() < 1e-9);
+        assert!((stale_action_rate(&[Unknown]) - 1.0).abs() < 1e-9);
     }
 
     #[test]
