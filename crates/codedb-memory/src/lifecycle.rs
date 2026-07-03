@@ -1,11 +1,15 @@
 //! P3 belief freshness lifecycle: fail-closed per-anchor freshness over the v2
 //! lattice, tier-aware serve decisions, and promote/demote/kill transitions.
 
+use codedb_freshness::vector::{VersionCoord, VersionVector};
+use codedb_freshness::view_vector::fact_vector_of_edge;
 use codedb_query::index::Indexes;
 use codedb_store::Hash;
 use codedb_view::effective::{resolve, EffectiveView};
 use codedb_view::layer::{DurableSnapshot, EditorOverlay, WorktreeOverlay};
-use codedb_view::version::RepoPath;
+use codedb_view::version::{FileState, FileVersion, LayerKind, RepoPath};
+
+use crate::change_fact::AnchorStamp;
 
 /// Build a durable-only [`EffectiveView`] from a structural snapshot's file set,
 /// keying each file's content hash to its `FileFact::blob`.
@@ -27,6 +31,41 @@ pub fn view_from_indexes(ix: &Indexes) -> EffectiveView {
         &WorktreeOverlay::default(),
         &EditorOverlay::default(),
     )
+}
+
+/// Reconstruct [`FileVersion`]s from a belief's verification stamp.
+///
+/// Each [`AnchorStamp`] becomes a durable, `Present` [`FileVersion`] carrying
+/// the content hash observed at verification time, so the resulting vector
+/// pins the belief to those exact bytes.
+fn stamp_file_versions(anchors: &[AnchorStamp]) -> Vec<FileVersion> {
+    anchors
+        .iter()
+        .map(|a| FileVersion {
+            path: RepoPath::new(a.path.clone()),
+            content_hash: a.content_hash,
+            layer: LayerKind::Durable,
+            layer_seq: 0,
+            state: FileState::Present,
+        })
+        .collect()
+}
+
+/// The belief's stored version vector: every anchor file keyed as
+/// `File(path) → Content(hash)` so editing ANY anchor invalidates it.
+///
+/// Uses cross-file [`fact_vector_of_edge`] semantics on purpose — a belief may
+/// span several anchor files, and a change to any one of them must move the
+/// vector. `ext`/`res` are the extractor/resolver tool coords that
+/// [`fact_vector_of_edge`] always records.
+#[must_use]
+pub fn belief_vector(
+    anchors: &[AnchorStamp],
+    ext: VersionCoord,
+    res: VersionCoord,
+) -> VersionVector {
+    // Cross-file semantics on purpose (fact_vector_of_edge keys every file).
+    fact_vector_of_edge(&stamp_file_versions(anchors), &[], ext, res)
 }
 
 #[cfg(test)]
@@ -88,5 +127,36 @@ mod tests {
             );
             assert_eq!(fv.state, FileState::Present);
         }
+    }
+
+    #[test]
+    fn belief_vector_keys_every_anchor_file() {
+        use codedb_freshness::vector::{InputId, VersionCoord};
+        let anchors = vec![
+            crate::change_fact::AnchorStamp {
+                path: "src/a.rs".into(),
+                content_hash: Hash::of(b"ah"),
+            },
+            crate::change_fact::AnchorStamp {
+                path: "src/b.rs".into(),
+                content_hash: Hash::of(b"bh"),
+            },
+        ];
+        let tool = VersionCoord::Tool {
+            semver: "1.0.0".into(),
+            commit: "c".into(),
+        };
+        let vv = belief_vector(&anchors, tool.clone(), tool.clone());
+        assert_eq!(
+            vv.entries.get(&InputId::File(RepoPath::new("src/a.rs"))),
+            Some(&VersionCoord::Content(Hash::of(b"ah")))
+        );
+        assert_eq!(
+            vv.entries.get(&InputId::File(RepoPath::new("src/b.rs"))),
+            Some(&VersionCoord::Content(Hash::of(b"bh")))
+        );
+        // fact_vector_of_edge always adds Extractor + Resolver (view_vector.rs:106-108).
+        assert!(vv.entries.contains_key(&InputId::Extractor));
+        assert!(vv.entries.contains_key(&InputId::Resolver));
     }
 }
