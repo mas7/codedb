@@ -9,6 +9,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::process::Command;
 
+use serde::{Deserialize, Serialize};
+
 use codedb_context::context::context_for_task;
 use codedb_context::contracts::{ChangeKind, EditSite, ProposedChange};
 use codedb_context::packet::TaskRequest;
@@ -233,6 +235,88 @@ pub fn run_seeded_case(scenario: &SeededChange) -> Result<SeededOutcome, BenchEr
     Ok(SeededOutcome { score })
 }
 
+/// Pre-registered thresholds for the P2 frontier gate.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FrontierGateConfig {
+    /// Minimum preserved-precision. Fail-closed: default `1.0` (no firewall may break).
+    pub preserved_precision_min: f32,
+    /// Minimum renegotiated-recall. Default `0.90`.
+    pub renegotiated_recall_min: f32,
+    /// Minimum scored actual breaks required for an admissible (non-vacuous) run.
+    pub min_actual_breaks: u32,
+}
+
+impl Default for FrontierGateConfig {
+    fn default() -> Self {
+        Self {
+            preserved_precision_min: 1.0,
+            renegotiated_recall_min: 0.90,
+            min_actual_breaks: 1,
+        }
+    }
+}
+
+/// The frontier-gate verdict (mirrors the `codedb_freshsim` verdict shape).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FrontierVerdict {
+    /// Preserved-precision and renegotiated-recall both clear their thresholds.
+    Continue,
+    /// A threshold failed — the frontier is not trustworthy for online serving.
+    OfflineOnly,
+    /// Too few scored breaks to decide (vacuous / underpowered).
+    Inconclusive,
+}
+
+/// Apply the frozen decision rule to a [`FrontierScore`].
+///
+/// Fail-closed precedence: any preserved violation (precision below `min`) is a hard
+/// `OfflineOnly`; then insufficient breaks ⇒ `Inconclusive`; then recall below `min`
+/// ⇒ `OfflineOnly`; else `Continue`.
+#[must_use]
+pub fn evaluate_frontier_gate(
+    m: &FrontierScore,
+    cfg: &FrontierGateConfig,
+) -> (FrontierVerdict, Vec<String>) {
+    let mut reasons = Vec::new();
+    let precision = m.preserved_precision();
+    let recall = m.renegotiated_recall();
+
+    let precision_ok = precision + 1e-6 >= cfg.preserved_precision_min;
+    reasons.push(format!(
+        "{}: preserved_precision={:.4} (safe={}, violations={}) min={:.2}",
+        if precision_ok { "PASS" } else { "FAIL" },
+        precision,
+        m.preserved_safe,
+        m.preserved_violations,
+        cfg.preserved_precision_min,
+    ));
+    if !precision_ok {
+        return (FrontierVerdict::OfflineOnly, reasons);
+    }
+
+    if m.actual_breaks < cfg.min_actual_breaks {
+        reasons.push(format!(
+            "INCONCLUSIVE: actual_breaks={} < min_actual_breaks={}",
+            m.actual_breaks, cfg.min_actual_breaks,
+        ));
+        return (FrontierVerdict::Inconclusive, reasons);
+    }
+
+    let recall_ok = recall + 1e-6 >= cfg.renegotiated_recall_min;
+    reasons.push(format!(
+        "{}: renegotiated_recall={:.4} (caught={}/{}) min={:.2}",
+        if recall_ok { "PASS" } else { "FAIL" },
+        recall,
+        m.renegotiated_caught,
+        m.actual_breaks,
+        cfg.renegotiated_recall_min,
+    ));
+    if !recall_ok {
+        return (FrontierVerdict::OfflineOnly, reasons);
+    }
+    (FrontierVerdict::Continue, reasons)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,5 +339,54 @@ mod tests {
             outcome.score
         );
         assert!(outcome.score.renegotiated_recall() >= 0.90);
+    }
+
+    #[test]
+    fn gate_passes_on_perfect_precision_and_full_recall() {
+        let m = FrontierScore {
+            preserved_safe: 3,
+            preserved_violations: 0,
+            renegotiated_caught: 2,
+            actual_breaks: 2,
+        };
+        let (v, _r) = evaluate_frontier_gate(&m, &FrontierGateConfig::default());
+        assert_eq!(v, FrontierVerdict::Continue);
+    }
+
+    #[test]
+    fn gate_fails_closed_on_any_preserved_violation() {
+        let m = FrontierScore {
+            preserved_safe: 9,
+            preserved_violations: 1,
+            renegotiated_caught: 5,
+            actual_breaks: 6,
+        };
+        let (v, r) = evaluate_frontier_gate(&m, &FrontierGateConfig::default());
+        assert_eq!(v, FrontierVerdict::OfflineOnly);
+        assert!(r.iter().any(|s| s.contains("preserved_precision")));
+    }
+
+    #[test]
+    fn gate_fails_on_low_recall() {
+        let m = FrontierScore {
+            preserved_safe: 4,
+            preserved_violations: 0,
+            renegotiated_caught: 1,
+            actual_breaks: 4,
+        };
+        let (v, _r) = evaluate_frontier_gate(&m, &FrontierGateConfig::default());
+        assert_eq!(v, FrontierVerdict::OfflineOnly); // recall 0.25 < 0.90
+    }
+
+    #[test]
+    fn gate_inconclusive_when_no_breaks() {
+        let m = FrontierScore {
+            preserved_safe: 2,
+            preserved_violations: 0,
+            renegotiated_caught: 0,
+            actual_breaks: 0,
+        };
+        let (v, _r) = evaluate_frontier_gate(&m, &FrontierGateConfig::default());
+        assert_eq!(v, FrontierVerdict::Inconclusive);
     }
 }
