@@ -206,7 +206,10 @@ pub fn evaluate_p3_gate(m: &P3GateInputs, cfg: &P3GateConfig) -> (P3Verdict, Vec
         );
     }
     let lift = m.served_not_rederived - m.control_recall;
-    reasons.push(format!("served lift {lift:.3} vs min {:.3}", cfg.served_lift_min));
+    reasons.push(format!(
+        "served lift {lift:.3} vs min {:.3}",
+        cfg.served_lift_min
+    ));
     if lift < cfg.served_lift_min {
         return (
             P3Verdict::Fail {
