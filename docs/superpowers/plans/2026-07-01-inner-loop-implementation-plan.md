@@ -4489,7 +4489,7 @@ impl Tier {
 
 5. **Wire the plain-data copy into the serve wire.** `crates/codedb-context/src/advisory.rs` already `use serde::{Deserialize, Serialize};` (verified `advisory.rs:8`). Add after `FragKind` (`advisory.rs:60`):
 ```rust
-/// Trust tier of a served belief (plain copy of `codedb_memory::tier::Tier`).
+/// Trust tier of a served belief (plain copy of `codedb_memory::belief::Tier`).
 ///
 /// Defined here so `codedb-context` stays free of any `codedb-memory` dependency.
 /// T0/T1 = authority (served as fact); T2/T3 = advisory (served as hint).
@@ -5638,6 +5638,8 @@ pub fn evaluate_p3_gate(m: &P3GateInputs, cfg: &P3GateConfig) -> (P3Verdict, Vec
 
 ## Task 11: End-to-end kill-metric — served-not-re-derived after an intervening change
 
+> CORRECTION (2026-07-04): the built ladder is `codedb_memory::belief::Tier` with variants `Structure/TestVerified/Corroborated/LlmAsserted` (§4a R-3), NOT `::tier::Tier::{T1,T3}`. The code below uses the real names; committed as `556a09e`.
+
 **Why.** The falsifiable proof that stale→silent→re-earned holds through a real extract/resolve snapshot. The gate inputs are **derived from the actual serve decisions** over the snapshot (`served_not_rederived` = fraction of the touched-area's fresh beliefs that `serve_decision` actually serves; `control_recall` = 0 because the cold arm has no belief store), NOT hand-fed literals.
 
 **Files.** Create `crates/codedb-memory/tests/p3_lifecycle.rs`.
@@ -5656,7 +5658,7 @@ use codedb_memory::change_fact::{AnchorStamp, SuiteStatus, Verification};
 use codedb_memory::gate::evaluate::{evaluate_p3_gate, P3GateConfig, P3GateInputs, P3Verdict};
 use codedb_memory::gate::metrics_v3::stale_action_rate;
 use codedb_memory::lifecycle::{belief_freshness, serve_decision, view_from_indexes, ServeDecision};
-use codedb_memory::tier::Tier;
+use codedb_memory::belief::Tier;
 use codedb_query::index::Indexes;
 use codedb_resolve::{resolve_snapshot, ResolveOpts};
 use codedb_store::{read_current, Hash, ObjectStore};
@@ -5705,7 +5707,7 @@ fn fresh_belief_served_stale_belief_silenced_then_gate_passes() {
 
     // Ground truth for this scenario: exactly ONE belief (A) should be served.
     let expected_fresh: u32 = 1;
-    let beliefs: [(Tier, &Verification); 2] = [(Tier::T1, &a), (Tier::T3, &b)];
+    let beliefs: [(Tier, &Verification); 2] = [(Tier::TestVerified, &a), (Tier::LlmAsserted, &b)];
 
     // SERVE: derive the metric from the real serve decisions (not literals).
     let mut served_fresh: Vec<Freshness> = Vec::new();
