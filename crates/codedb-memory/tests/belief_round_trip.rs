@@ -8,7 +8,7 @@ use codedb_memory::belief::{
     Belief, BeliefAnchor, BeliefFreshness, BeliefKind, BeliefMode, BeliefProvenance, BeliefStatus,
     FreshnessSource, Tier,
 };
-use codedb_memory::belief_context::context_for_task_with_beliefs;
+use codedb_memory::belief_context::{anchor_content_hash, context_for_task_with_beliefs};
 use codedb_memory::belief_log::{append_belief, load_beliefs};
 use codedb_query::index::Indexes;
 use codedb_resolve::{resolve_snapshot, Confidence, ResolveOpts};
@@ -78,7 +78,7 @@ fn belief_round_trips_write_anchor_serve_with_correct_tier_and_freshness() {
         tier: Tier::TestVerified,
         freshness: BeliefFreshness {
             source: FreshnessSource::AnchorHash,
-            stamp: record_sym,
+            stamp: anchor_content_hash(&ix, &[record_sym]),
             status: BeliefStatus::Fresh,
         },
         provenance: BeliefProvenance {

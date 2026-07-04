@@ -5,11 +5,13 @@
 //! injects them through `TaskRequest::beliefs`, exactly as `context_memory.rs`
 //! injects `MemoryFragment`s.
 //!
-//! # P0 freshness (presence-based)
+//! # Freshness (content-hash)
 //!
 //! For `FreshnessSource::AnchorHash`, a belief is `Fresh` iff every anchored
-//! symbol id is still present in the live `Indexes` (a moved/removed symbol gets a
-//! new `SymbolFact::id`, so the old anchor id disappears ⇒ `Stale`, fail-closed).
+//! symbol id is still present in the live `Indexes` AND the anchor's current
+//! content fingerprint ([`anchor_content_hash`]) still matches the stored stamp.
+//! So a rename/move/delete (the old `SymbolFact::id` disappears) OR a body edit
+//! (the anchored file's blob changes) both ⇒ `Stale`, fail-closed.
 //! `FreshnessSource::TestPass` trusts the stored status (test execution is P2/P3).
 //! `Killed` is absorbing.
 
@@ -22,7 +24,33 @@ use codedb_store::{Hash, ObjectStore, StoreError};
 
 use crate::belief::{Belief, BeliefKind, BeliefStatus, FreshnessSource, Tier};
 
-/// Re-derive a belief's freshness status against the live index (P0: presence-based).
+/// Deterministic content fingerprint of an anchor: the anchored symbols' files'
+/// current blob hashes, sorted and hashed together.
+///
+/// Two snapshots agree iff none of the anchored symbols' files changed — so this
+/// changes on a body edit (the file blob changes), not only on a rename/delete.
+/// An empty or all-absent anchor yields a fixed sentinel that never equals a real
+/// stamp (so it fail-closes to `Stale`).
+#[must_use]
+pub fn anchor_content_hash(ix: &Indexes, symbols: &[Hash]) -> Hash {
+    let mut blobs: Vec<String> = symbols
+        .iter()
+        .filter_map(|h| ix.symbols.get(h))
+        .filter_map(|s| ix.files.get(&s.file))
+        .map(|f| f.blob.to_string())
+        .collect();
+    blobs.sort_unstable();
+    Hash::of(blobs.join(",").as_bytes())
+}
+
+/// Re-derive a belief's freshness against the live index.
+///
+/// Fail-closed. For [`FreshnessSource::AnchorHash`], the belief is `Fresh` only
+/// when every anchored symbol is still present AND the anchor's current content
+/// fingerprint ([`anchor_content_hash`]) still matches the stored stamp — so a
+/// rename/move/delete (id gone) OR a body edit (file blob changed) both yield
+/// `Stale`. [`FreshnessSource::TestPass`] trusts the stored status; `Killed` is
+/// absorbing.
 #[must_use]
 pub fn belief_live_status(belief: &Belief, ix: &Indexes) -> BeliefStatus {
     if belief.freshness.status == BeliefStatus::Killed {
@@ -36,7 +64,9 @@ pub fn belief_live_status(belief: &Belief, ix: &Indexes) -> BeliefStatus {
                     .symbols
                     .iter()
                     .all(|h| ix.symbols.contains_key(h));
-            if all_present {
+            if all_present
+                && anchor_content_hash(ix, &belief.anchor.symbols) == belief.freshness.stamp
+            {
                 BeliefStatus::Fresh
             } else {
                 BeliefStatus::Stale
@@ -105,11 +135,12 @@ pub fn to_context_belief(b: &Belief, status: BeliefStatus) -> codedb_context::be
     }
 }
 
-/// Build a context packet that carries the beliefs anchored to the task's seeds.
+/// Build a context packet that carries the FRESH beliefs anchored to the task's seeds.
 ///
-/// Fail-closed: `Killed` beliefs are withheld entirely; every served belief's
-/// status is re-derived against the live snapshot (never trusted from storage
-/// for `AnchorHash` sources).
+/// Fail-closed and fresh-or-silent: every belief's status is re-derived against
+/// the live snapshot (never trusted from storage for `AnchorHash`), and only
+/// `Fresh` beliefs are served — `Stale` (anchor moved/removed or file body
+/// changed) and `Killed` are WITHHELD, never served as a possibly-outdated claim.
 ///
 /// # Errors
 /// Returns [`StoreError`] if the structural store cannot be read.
@@ -140,15 +171,17 @@ pub fn context_for_task_with_beliefs(
         })
         .collect();
 
+    // Fresh-or-silent: serve ONLY beliefs whose live status re-derives to `Fresh`.
+    // `Stale` (anchor moved/removed or file body changed) and `Killed` are WITHHELD
+    // — never served as a possibly-outdated claim; a stale belief re-derives silently.
     let served: Vec<codedb_context::beliefs::Belief> =
         select_beliefs_for_seeds(beliefs, &seed_symbols)
             .into_iter()
             .filter_map(|b| {
-                let status = belief_live_status(b, &ix);
-                if status == BeliefStatus::Killed {
-                    None
+                if belief_live_status(b, &ix) == BeliefStatus::Fresh {
+                    Some(to_context_belief(b, BeliefStatus::Fresh))
                 } else {
-                    Some(to_context_belief(b, status))
+                    None
                 }
             })
             .collect();
@@ -209,7 +242,7 @@ mod tests {
         (tmp, ix)
     }
 
-    fn belief_on(sym: Hash, source: FreshnessSource, status: BeliefStatus) -> Belief {
+    fn belief_on(sym: Hash, source: FreshnessSource, status: BeliefStatus, stamp: Hash) -> Belief {
         let anchor = BeliefAnchor {
             symbols: vec![sym],
             edge: None,
@@ -224,7 +257,7 @@ mod tests {
             tier: Tier::TestVerified,
             freshness: BeliefFreshness {
                 source,
-                stamp: Hash::of(b"s"),
+                stamp,
                 status,
             },
             provenance: BeliefProvenance {
@@ -243,8 +276,38 @@ mod tests {
             .get("record")
             .and_then(|v| v.first())
             .expect("record");
-        let b = belief_on(record_sym, FreshnessSource::AnchorHash, BeliefStatus::Fresh);
+        // Stamp = the anchor's current content fingerprint → matches → Fresh.
+        let stamp = anchor_content_hash(&ix, &[record_sym]);
+        let b = belief_on(
+            record_sym,
+            FreshnessSource::AnchorHash,
+            BeliefStatus::Fresh,
+            stamp,
+        );
         assert_eq!(belief_live_status(&b, &ix), BeliefStatus::Fresh);
+    }
+
+    #[test]
+    fn live_status_stale_when_content_fingerprint_mismatches() {
+        let (_tmp, ix) = build_ix();
+        let record_sym = *ix
+            .by_name
+            .get("record")
+            .and_then(|v| v.first())
+            .expect("record");
+        // Symbol still present, but the stored stamp does NOT match the current
+        // file fingerprint — i.e. the anchored file's body changed since deposit.
+        let b = belief_on(
+            record_sym,
+            FreshnessSource::AnchorHash,
+            BeliefStatus::Fresh,
+            Hash::of(b"stale-body-fingerprint"),
+        );
+        assert_eq!(
+            belief_live_status(&b, &ix),
+            BeliefStatus::Stale,
+            "a body edit (stamp != current fingerprint) must fail-close to Stale"
+        );
     }
 
     #[test]
@@ -254,6 +317,7 @@ mod tests {
             Hash::of(b"ghost"),
             FreshnessSource::AnchorHash,
             BeliefStatus::Fresh,
+            Hash::of(b"s"),
         );
         assert_eq!(
             belief_live_status(&b, &ix),
@@ -274,6 +338,7 @@ mod tests {
             record_sym,
             FreshnessSource::AnchorHash,
             BeliefStatus::Killed,
+            Hash::of(b"s"),
         );
         assert_eq!(belief_live_status(&b, &ix), BeliefStatus::Killed);
     }
@@ -286,11 +351,17 @@ mod tests {
             .get("record")
             .and_then(|v| v.first())
             .expect("record");
-        let hit = belief_on(record_sym, FreshnessSource::AnchorHash, BeliefStatus::Fresh);
+        let hit = belief_on(
+            record_sym,
+            FreshnessSource::AnchorHash,
+            BeliefStatus::Fresh,
+            Hash::of(b"s"),
+        );
         let miss = belief_on(
             Hash::of(b"other"),
             FreshnessSource::AnchorHash,
             BeliefStatus::Fresh,
+            Hash::of(b"s"),
         );
         let beliefs = vec![hit.clone(), miss];
         let seeds: std::collections::HashSet<Hash> = std::iter::once(record_sym).collect();

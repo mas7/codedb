@@ -9,9 +9,9 @@
 //! same belief against v2 yields a non-`Current` verdict, so `serve_decision`
 //! WITHHOLDS it (fail-closed — silent, not a lie). Re-stamping against v2 re-earns it.
 //!
-//! (Note: the shipping `context --beliefs` CLI uses the simpler *presence-based*
-//! check `belief_live_status`, which catches rename/move/delete but NOT body edits;
-//! wiring this content-hash path into the CLI serve is a small follow-up.)
+//! (The shipping `context --beliefs` CLI serve now uses the same content-hash idea:
+//! `belief_live_status` compares the anchor's current file fingerprint to the stamp,
+//! so it catches body edits too, and serves fresh-or-silent — Stale/Killed withheld.)
 
 use codedb_extract::extract_commit;
 use codedb_freshness::vector::VersionCoord;
