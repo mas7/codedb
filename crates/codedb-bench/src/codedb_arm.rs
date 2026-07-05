@@ -19,7 +19,7 @@ use crate::types::{ContextResult, ReplayTask, SurfacedItem};
 /// Matches the context seeder's own `MAX_SEEDS` cap so the seeder never has to
 /// truncate; grep hits arrive in rank order (match-count desc), so the most
 /// relevant symbols seed first.
-const GREP_SEED_MAX: usize = 24;
+pub(crate) const GREP_SEED_MAX: usize = 24;
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -80,38 +80,63 @@ pub fn codedb_arm(
         GREP_SEED_MAX,
     )?;
 
-    // Run context_for_task.
-    let req = TaskRequest {
+    // Run context_for_task via the shared request builder + packet mapper.
+    let req = build_request(task, budget, explicit_symbols, vec![], vec![], None);
+    let packet = context_for_task(&snap.os, snap.root, &req)
+        .map_err(|e: StoreError| BenchError::Io(std::io::Error::other(e.to_string())))?;
+    let result = result_from_packet(repo, parent_sha, &packet)?;
+    Ok(CodedbArm { result, packet })
+}
+
+/// Build the `TaskRequest` shared by the cold and served arms.
+///
+/// Cold arm: `advisory_candidates`/`memory_fragments` empty, `memory_budget`
+/// `None` (⇒ `reclaim_mem = false`, byte-identical to the v1 request). The
+/// `want_frontier: true`, `beliefs: []`, `proposed_change: None` fields reproduce
+/// the exact values the inlined `codedb_arm` body set, preserving its behavior.
+pub(crate) fn build_request(
+    task: &ReplayTask,
+    budget: u32,
+    explicit_symbols: Vec<String>,
+    advisory_candidates: Vec<codedb_context::advisory::AdvisoryCandidate>,
+    memory_fragments: Vec<codedb_context::advisory::MemoryFragment>,
+    memory_budget: Option<u32>,
+) -> TaskRequest {
+    TaskRequest {
         text: task.task_text.clone(),
         cursor: None,
         explicit_symbols,
         token_budget: budget,
         confidence_floor: Confidence::Probable,
-        memory_budget: None,
-        advisory_candidates: vec![],
-        memory_fragments: vec![],
-        reclaim_mem: false,
+        memory_budget,
+        advisory_candidates,
+        memory_fragments,
+        reclaim_mem: memory_budget.is_some(),
         want_frontier: true,
         beliefs: vec![],
         proposed_change: None,
-    };
+    }
+}
 
-    let packet = context_for_task(&snap.os, snap.root, &req)
-        .map_err(|e: StoreError| BenchError::Io(std::io::Error::other(e.to_string())))?;
-
-    // Map PackedItems → SurfacedItems.
+/// Map a served `ContextPacket` into the benchmark-comparable `ContextResult`.
+///
+/// Signature items use `pi.text`; FullBody/Slice read `git show <parent>:<file>`
+/// bytes sliced by `byte_range` (identical to the original `codedb_arm` body).
+///
+/// # Errors
+/// Returns [`BenchError`] on git subprocess or store failure.
+pub(crate) fn result_from_packet(
+    repo: &Path,
+    parent_sha: &str,
+    packet: &ContextPacket,
+) -> Result<ContextResult, BenchError> {
     let mut items: Vec<SurfacedItem> = Vec::with_capacity(packet.items.len());
     let mut surfaced_files: BTreeSet<String> = BTreeSet::new();
     let mut surfaced_symbols: BTreeSet<String> = BTreeSet::new();
-
     for pi in &packet.items {
         let content = match pi.mode {
-            SliceMode::Signature => {
-                // Signature items carry the exact text in the packet.
-                pi.text.clone().unwrap_or_default()
-            }
+            SliceMode::Signature => pi.text.clone().unwrap_or_default(),
             SliceMode::FullBody | SliceMode::Slice => {
-                // Read the file bytes from the git object database.
                 let bytes = git_show_bytes(repo, parent_sha, &pi.file)?;
                 let start = pi.byte_range.0 as usize;
                 let end = (pi.byte_range.1 as usize).min(bytes.len());
@@ -119,12 +144,7 @@ pub fn codedb_arm(
                 String::from_utf8_lossy(slice).into_owned()
             }
         };
-
-        // Recompute est_tokens from content length to maintain the invariant.
-        // The packer's value and the recomputed value should agree; use recomputed
-        // to be defensive about any rounding differences.
         let est_tokens = count_tokens(content.len() as u32);
-
         items.push(SurfacedItem {
             file: pi.file.clone(),
             byte_range: pi.byte_range,
@@ -134,18 +154,13 @@ pub fn codedb_arm(
         surfaced_files.insert(pi.file.clone());
         surfaced_symbols.insert(pi.name_path.clone());
     }
-
-    let total_tokens = packet.used_tokens;
-
-    let result = ContextResult {
+    Ok(ContextResult {
         arm: "codedb".to_owned(),
         items,
-        total_tokens,
+        total_tokens: packet.used_tokens,
         surfaced_files,
         surfaced_symbols,
-    };
-
-    Ok(CodedbArm { result, packet })
+    })
 }
 
 // ---------------------------------------------------------------------------

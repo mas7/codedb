@@ -1,14 +1,18 @@
 //! Served-arm belief store and belief-augmented serve (P6).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use codedb_context::advisory::{
     AdvisoryCandidate, AdvisorySource, FragKind, FreshnessTag, MemoryFragment,
 };
+use codedb_context::context::context_for_task;
 use codedb_resolve::Confidence;
-use codedb_store::Hash;
+use codedb_store::{Hash, StoreError};
 
+use crate::codedb_arm::{build_request, result_from_packet, CodedbArm, GREP_SEED_MAX};
 use crate::ground_truth::GroundTruth;
+use crate::replay::BenchError;
 use crate::snapshot::ParentSnapshot;
 use crate::tokens::count_tokens;
 use crate::types::ReplayTask;
@@ -172,6 +176,42 @@ pub fn deposits_from_ground_truth(
     out
 }
 
+/// Serve a task against a pre-built parent snapshot, threading accumulated
+/// beliefs (`advisory_candidates` + `memory_fragments` under `memory_budget`).
+///
+/// With empty beliefs and `memory_budget = None` this is byte-identical to the
+/// cold arm (see `cold_serve_equals_codedb_arm_control_invariant`). Sharing the
+/// snapshot lets one commit's cold+served pair run from a single extract/resolve.
+///
+/// # Errors
+/// Returns [`BenchError`] on git/store failure.
+#[allow(clippy::too_many_arguments)]
+pub fn serve_with_beliefs(
+    repo: &Path,
+    parent_sha: &str,
+    snap: &ParentSnapshot,
+    task: &ReplayTask,
+    budget: u32,
+    advisory_candidates: Vec<AdvisoryCandidate>,
+    memory_fragments: Vec<MemoryFragment>,
+    memory_budget: Option<u32>,
+) -> Result<CodedbArm, BenchError> {
+    let explicit_symbols =
+        crate::baseline::grep_seed_symbols(repo, parent_sha, &task.task_text, snap, GREP_SEED_MAX)?;
+    let req = build_request(
+        task,
+        budget,
+        explicit_symbols,
+        advisory_candidates,
+        memory_fragments,
+        memory_budget,
+    );
+    let packet = context_for_task(&snap.os, snap.root, &req)
+        .map_err(|e: StoreError| BenchError::Io(std::io::Error::other(e.to_string())))?;
+    let result = result_from_packet(repo, parent_sha, &packet)?;
+    Ok(CodedbArm { result, packet })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,5 +351,77 @@ mod tests {
         assert!(deposits.iter().all(|d| d.scope == "src/lib.rs"));
         assert!(deposits.iter().any(|d| d.name_path.contains("compute")));
         assert_eq!(deposits, deposits_from_ground_truth(&gt, &task, &snap));
+    }
+
+    #[test]
+    fn cold_serve_equals_codedb_arm_control_invariant() {
+        use crate::codedb_arm::codedb_arm;
+        use crate::snapshot::build_parent_snapshot;
+        use std::process::Command as Cmd;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let repo = dir.path().to_path_buf();
+        let git = |a: &[&str]| {
+            assert!(Cmd::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(a)
+                .status()
+                .unwrap()
+                .success())
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "t@e.com"]);
+        git(&["config", "user.name", "T"]);
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(
+            repo.join("src/auth.rs"),
+            "/// a\npub fn authenticate_user() -> bool { true }\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "add authenticate user entry point"]);
+        std::fs::write(
+            repo.join("src/auth.rs"),
+            "/// a\npub fn authenticate_user() -> bool { false }\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "flip authenticate default to false"]);
+        let child = String::from_utf8(
+            Cmd::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+
+        let task = crate::replay::build_task(&repo, &child).unwrap().unwrap();
+        let snap = build_parent_snapshot(&repo, &task.parent).unwrap();
+
+        let baseline = codedb_arm(&repo, &task.parent, &task, 8192).unwrap();
+        let cold = serve_with_beliefs(
+            &repo,
+            &task.parent,
+            &snap,
+            &task,
+            8192,
+            vec![],
+            vec![],
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(
+            baseline.result, cold.result,
+            "empty-store serve must equal codedb_arm"
+        );
+        assert_eq!(baseline.packet.items.len(), cold.packet.items.len());
+        assert_eq!(baseline.packet.used_tokens, cold.packet.used_tokens);
     }
 }
