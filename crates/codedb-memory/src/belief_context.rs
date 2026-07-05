@@ -186,8 +186,22 @@ pub fn context_for_task_with_beliefs(
             })
             .collect();
 
+    // P4 — intent recall: surface anchored sites of similar past intents into the
+    // advisory band (below all structural candidates; never authority). When no
+    // IntentAnchor scores above the floor this is empty and `advisory` equals
+    // `base_req.advisory_candidates` — byte-identical to the pre-P4 serve.
+    let mut advisory = base_req.advisory_candidates.clone();
+    advisory.extend(crate::intent::locate_by_intent(
+        beliefs,
+        &ix,
+        &base_req.text,
+        crate::intent::INTENT_RECALL_K,
+        crate::intent::INTENT_RECALL_FLOOR,
+    ));
+
     let augmented_req = TaskRequest {
         beliefs: served,
+        advisory_candidates: advisory,
         ..base_req.clone()
     };
     context_for_task(os, root, &augmented_req)
@@ -368,5 +382,122 @@ mod tests {
         let sel = select_beliefs_for_seeds(&beliefs, &seeds);
         assert_eq!(sel.len(), 1);
         assert_eq!(sel[0].belief_id, hit.belief_id);
+    }
+
+    /// Like `build_ix` but also returns the store + root so the full serve path
+    /// (`context_for_task_with_beliefs`) can be exercised.
+    fn build_ix_full() -> (tempfile::TempDir, ObjectStore, Hash, Indexes) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        let store = tmp.path().join("store");
+        std::fs::create_dir_all(repo.join("src")).expect("mkdir");
+        std::fs::write(repo.join("src/record.rs"), b"pub fn record() {}\n").expect("w");
+        std::fs::write(repo.join("src/lib.rs"), b"pub mod record;\n").expect("w");
+        let git = |a: &[&str]| {
+            assert!(Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(a)
+                .status()
+                .expect("git")
+                .success());
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "t@e.com"]);
+        git(&["config", "user.name", "T"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "init"]);
+        extract_commit(&repo, "HEAD", &store).expect("extract");
+        resolve_snapshot(
+            &store,
+            ResolveOpts {
+                strict: false,
+                test_depth: 2,
+            },
+        )
+        .expect("resolve");
+        let os = ObjectStore::open(&store).expect("open");
+        let root = read_current(&store).expect("read_current");
+        let ix = Indexes::build(&os, root).expect("build ix");
+        (tmp, os, root, ix)
+    }
+
+    fn intent_req(text: &str) -> TaskRequest {
+        TaskRequest {
+            text: text.to_owned(),
+            cursor: None,
+            explicit_symbols: vec![],
+            token_budget: 2000,
+            confidence_floor: codedb_resolve::Confidence::Textual,
+            memory_budget: None,
+            advisory_candidates: vec![],
+            memory_fragments: vec![],
+            reclaim_mem: false,
+            want_frontier: false,
+            beliefs: vec![],
+            proposed_change: None,
+        }
+    }
+
+    #[test]
+    fn intent_recall_surfaces_symbol_via_advisory_when_warm_and_not_when_cold() {
+        let (_tmp, os, root, ix) = build_ix_full();
+        let record_sym = *ix
+            .by_name
+            .get("record")
+            .and_then(|v| v.first())
+            .expect("record");
+
+        // An IntentAnchor for a PAST intent that fixed `record`. Its claim overlaps
+        // the task text semantically but NOT lexically (no "record" token), so any
+        // surfacing of `record` can only come through intent recall — not lexical seeding.
+        let intent = "make the append only log persistent";
+        let anchor = BeliefAnchor {
+            symbols: vec![record_sym],
+            edge: None,
+            test: None,
+        };
+        let belief = Belief {
+            belief_id: Belief::compute_belief_id(&BeliefKind::IntentAnchor, intent, &anchor),
+            kind: BeliefKind::IntentAnchor,
+            claim: intent.to_owned(),
+            anchor,
+            tier: Tier::LlmAsserted,
+            freshness: BeliefFreshness {
+                source: FreshnessSource::AnchorHash,
+                stamp: Hash::of(intent.as_bytes()),
+                status: BeliefStatus::Fresh,
+            },
+            provenance: BeliefProvenance {
+                task_id: String::new(),
+                mode: BeliefMode::OneShot,
+                seen_count: 1,
+            },
+        };
+
+        let req = intent_req("persistent append only logging");
+
+        // WARM: the intent anchor surfaces `record` in the advisory band (score < 0).
+        let warm = context_for_task_with_beliefs(&os, root, &req, &[belief]).expect("warm");
+        let hit = warm.items.iter().find(|it| it.symbol == record_sym);
+        assert!(
+            hit.is_some(),
+            "intent recall should surface `record`: {:?}",
+            warm.items
+                .iter()
+                .map(|it| &it.name_path)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            hit.expect("hit").score < 0.0,
+            "intent seed must land in the advisory band (< 0), never among structural"
+        );
+
+        // COLD: no beliefs → `record` is not surfaced (not lexically seeded either).
+        let cold = context_for_task_with_beliefs(&os, root, &req, &[]).expect("cold");
+        assert!(
+            !cold.items.iter().any(|it| it.symbol == record_sym),
+            "without memory the site stays hidden"
+        );
     }
 }
