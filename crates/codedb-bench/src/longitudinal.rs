@@ -2,12 +2,20 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Duration;
 
 use codedb_store::Hash;
 
-use crate::metrics::longitudinal_slope;
+use crate::edit_stage::EditorModel;
+use crate::ground_truth::ground_truth;
+use crate::metrics::{
+    longitudinal_slope, ordered_files, recall_at_k, rework_turns, served_cold_divergence,
+    silent_regression,
+};
 use crate::replay::{build_task, is_in_scope, selected_commits, BenchError};
-use crate::served::ServeMode;
+use crate::run::run_edit_stage;
+use crate::served::{deposits_from_ground_truth, serve_with_beliefs, BeliefStore, ServeMode};
+use crate::snapshot::build_parent_snapshot;
 
 /// A touched-area window: the oldest-first sequence of in-scope commits whose
 /// diff touched a single `.rs` file.
@@ -259,6 +267,166 @@ pub fn render_longitudinal_table(report: &LongitudinalReport) -> String {
     out
 }
 
+/// Configuration for a longitudinal served-vs-cold run.
+pub struct LongitudinalConfig {
+    /// Git repository to replay.
+    pub repo: std::path::PathBuf,
+    /// Maximum touched-area windows to evaluate.
+    pub max_windows: usize,
+    /// Minimum positions per window (short windows are dropped).
+    pub min_window_len: usize,
+    /// Token budget per arm per position.
+    pub budget: u32,
+    /// Belief sub-budget carved for the served arm (`None` disables serving).
+    pub mem_budget: Option<u32>,
+    /// Edit-stage seeds per (position, arm).
+    pub seeds: u32,
+    /// `cargo test` timeout per seed.
+    pub test_timeout: Duration,
+    /// Pre-registration hash stamped into the report (admissibility).
+    pub gate_config_hash: Option<String>,
+    /// Exact window-id allowlist (the pinned gate set); `None` = all windows.
+    pub gate_window_ids: Option<std::collections::BTreeSet<String>>,
+}
+
+/// Run the longitudinal served-vs-cold experiment.
+///
+/// For every touched-area window (oldest-first), a fresh [`BeliefStore`] carries
+/// deposits across positions: each position runs the COLD arm (no beliefs) and
+/// the SERVED arm (beliefs from prior positions in the same scope), then deposits
+/// this position's ground-truth beliefs for the next. Both arms share one parent
+/// snapshot. No wall-clock is recorded, so the JSON is byte-identical across runs.
+///
+/// # Errors
+/// Returns [`BenchError`] on git/store/io failure.
+pub fn run_longitudinal(
+    cfg: &LongitudinalConfig,
+    editor: &dyn EditorModel,
+    out_dir: &Path,
+) -> Result<LongitudinalReport, BenchError> {
+    let mut windows = touched_windows(&cfg.repo, cfg.max_windows, cfg.min_window_len)?;
+    if let Some(allow) = &cfg.gate_window_ids {
+        windows.retain(|w| allow.contains(&w.window_id));
+    }
+
+    let mut records: Vec<LongTaskRecord> = Vec::new();
+
+    for window in &windows {
+        let mut store = BeliefStore::new();
+        let scopes: std::collections::BTreeSet<String> =
+            std::iter::once(window.scope.clone()).collect();
+
+        for (pos, sha) in window.commits.iter().enumerate() {
+            let task = match build_task(&cfg.repo, sha)? {
+                Some(t) => t,
+                None => continue,
+            };
+            let snap = build_parent_snapshot(&cfg.repo, &task.parent)?;
+            let gt = ground_truth(&cfg.repo, &task, &snap)?;
+
+            // Cold arm: empty store, no belief budget (== codedb_arm).
+            let cold = serve_with_beliefs(
+                &cfg.repo,
+                &task.parent,
+                &snap,
+                &task,
+                cfg.budget,
+                vec![],
+                vec![],
+                None,
+            )?;
+            // Served arm: beliefs accumulated for this scope so far.
+            let (cands, frags) = store.serve(&scopes);
+            let served = serve_with_beliefs(
+                &cfg.repo,
+                &task.parent,
+                &snap,
+                &task,
+                cfg.budget,
+                cands,
+                frags,
+                cfg.mem_budget,
+            )?;
+
+            // Single-shot edit stage (agentic = None ⇒ audit is ignored, so pass
+            // None; MockEditor ⇒ deterministic passed=false, timed_out=false).
+            let (cold_passed, cold_timed) = run_edit_stage(
+                &cfg.repo,
+                &task.parent,
+                &task.test_signal,
+                cfg.seeds,
+                cfg.test_timeout,
+                editor,
+                None,
+                None,
+                &task.task_text,
+                &cold.result.items,
+            )?;
+            let (served_passed, served_timed) = run_edit_stage(
+                &cfg.repo,
+                &task.parent,
+                &task.test_signal,
+                cfg.seeds,
+                cfg.test_timeout,
+                editor,
+                None,
+                None,
+                &task.task_text,
+                &served.result.items,
+            )?;
+
+            let cold_files = ordered_files(&cold.result.items);
+            let served_files = ordered_files(&served.result.items);
+            let divergence = served_cold_divergence(&cold.packet, &served.packet);
+
+            let pos = pos as u32;
+            records.push(LongTaskRecord {
+                window_id: window.window_id.clone(),
+                scope: window.scope.clone(),
+                position: pos,
+                task_id: task.id.clone(),
+                arm: ServeMode::Cold.arm_label().to_owned(),
+                total_tokens: cold.result.total_tokens,
+                recall_10_files: recall_at_k(&cold_files, &gt.files, 10),
+                recall_k_files: recall_at_k(&cold_files, &gt.files, usize::MAX),
+                served_cold_divergence: 0.0,
+                passed: cold_passed,
+                timed_out: cold_timed,
+                // VERIFY (model-gated deferral): real rework/regression need turn
+                // count out of agentic::run_agentic_edit (EditOutcome) + a
+                // parent/post full-suite run. run_edit_stage returns only
+                // (passed, timed_out) today, so under MockEditor these are
+                // 0/false and evaluate_p6 → PendingModel.
+                rework_turns: rework_turns(1),
+                silent_regression: silent_regression(cold_passed, cold_passed, cold_passed),
+            });
+            records.push(LongTaskRecord {
+                window_id: window.window_id.clone(),
+                scope: window.scope.clone(),
+                position: pos,
+                task_id: task.id.clone(),
+                arm: ServeMode::Served.arm_label().to_owned(),
+                total_tokens: served.result.total_tokens,
+                recall_10_files: recall_at_k(&served_files, &gt.files, 10),
+                recall_k_files: recall_at_k(&served_files, &gt.files, usize::MAX),
+                served_cold_divergence: divergence,
+                passed: served_passed,
+                timed_out: served_timed,
+                rework_turns: rework_turns(1),
+                silent_regression: silent_regression(served_passed, served_passed, served_passed),
+            });
+
+            // Deposit AFTER serving so position p+1 is served by p's beliefs.
+            let deposits = deposits_from_ground_truth(&gt, &task, &snap);
+            store.deposit(&deposits);
+        }
+    }
+
+    let report = aggregate_longitudinal(&records, cfg.gate_config_hash.clone());
+    write_longitudinal_json(&report, out_dir).map_err(BenchError::Io)?;
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,6 +483,36 @@ mod tests {
         let (_d, repo) = tiny_repo_touching_one_file(2); // only 1 in-scope child
         let windows = touched_windows(&repo, 8, 3).unwrap();
         assert!(windows.iter().all(|w| w.commits.len() >= 3));
+    }
+
+    #[test]
+    fn run_longitudinal_produces_both_arms_per_position() {
+        use crate::edit_stage::MockEditor;
+        let (_d, repo) = tiny_repo_touching_one_file(4);
+        let cfg = LongitudinalConfig {
+            repo: repo.clone(),
+            max_windows: 8,
+            min_window_len: 2,
+            budget: 4000,
+            mem_budget: Some(600),
+            seeds: 1,
+            test_timeout: std::time::Duration::from_secs(30),
+            gate_config_hash: None,
+            gate_window_ids: None,
+        };
+        let editor = MockEditor::returning("");
+        let dir = tempfile::TempDir::new().unwrap();
+        let report = run_longitudinal(&cfg, &editor, dir.path()).unwrap();
+
+        let served = crate::served::ServeMode::Served.arm_label();
+        let cold = crate::served::ServeMode::Cold.arm_label();
+        let n_served = report.per_task.iter().filter(|r| r.arm == served).count();
+        let n_cold = report.per_task.iter().filter(|r| r.arm == cold).count();
+        assert!(
+            n_served > 0 && n_served == n_cold,
+            "served/cold rows must pair up"
+        );
+        assert!(!report.windows.is_empty());
     }
 
     #[test]
