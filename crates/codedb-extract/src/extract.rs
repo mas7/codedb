@@ -79,6 +79,15 @@ pub fn extract_commit(
 
     for path in &paths {
         let bytes = git_show(repo, commit, path)?;
+        // Persist the raw file blob (content-addressed; the object hash equals
+        // `FileFact.blob = Hash::of(bytes)`, so this is idempotent and dedupes
+        // identical files). This is what lets the query side grep file CONTENT —
+        // comments, string literals, test names — not just symbol names, which
+        // the seeder needs to reach files whose relevance is not in a symbol name.
+        // NOTE: the blob is referenced by `FileFact.blob` but not by the manifest
+        // root, so a future `gc` that only walks the manifest would reclaim it;
+        // re-extract restores it. (GC blob-reachability is a follow-up.)
+        os.put(&bytes)?;
         let fx = walk_file(path, &bytes);
         file_raws.push(fx.file.to_raw()?);
         for s in &fx.symbols {

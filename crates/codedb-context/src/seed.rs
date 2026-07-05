@@ -36,6 +36,16 @@ const CONTENT_MAX_POSTING: usize = 32;
 /// band so a body reference never outranks a symbol-name match.
 const CONTENT_MIN_STRENGTH: f32 = 0.2;
 
+/// Strength for content-grep seeds (pass E). Kept just below the Explicit/Cursor
+/// band (1.0) so a content-matched file is reliably surfaced — mirroring the
+/// benchmark's prior git-grep crutch, which fed grep hits as explicit seeds.
+const CONTENT_GREP_STRENGTH: f32 = 0.9;
+/// Cap on total content-grep seeds so a common token cannot flood the seed set.
+const CONTENT_GREP_MAX_HITS: usize = 24;
+/// Cap on files seeded per task token (breadth control; avoids one token
+/// dominating the whole content-grep budget).
+const CONTENT_GREP_MAX_FILES_PER_TOKEN: usize = 4;
+
 // ---------------------------------------------------------------------------
 // Stopwords
 // ---------------------------------------------------------------------------
@@ -53,13 +63,31 @@ static STOPWORDS: &[&str] = &[
 // ---------------------------------------------------------------------------
 
 /// Derive an initial set of [`SeedTrace`]s from a [`TaskRequest`] using the
-/// structural indexes.
+/// structural indexes (symbol names only — no file content).
 ///
-/// The function runs four passes (Explicit, Cursor, Lexical, Content), merges
-/// results by symbol hash (keeping the max strength), sorts by `(strength desc,
-/// name_path asc)`, and caps at [`MAX_SEEDS`].
+/// Runs passes Explicit, Cursor, Lexical, and Content (name sub-word), merges by
+/// symbol hash (max strength), sorts by `(strength desc, name_path asc)`, and
+/// caps at [`MAX_SEEDS`]. For content-grep seeding over file bodies, use
+/// [`seed_with_content`].
 #[must_use]
 pub fn seed(ix: &Indexes, req: &TaskRequest) -> Vec<SeedTrace> {
+    seed_impl(ix, req, &HashMap::new())
+}
+
+/// Like [`seed`], plus a content-grep pass over `blobs` (file id → **lowercased**
+/// raw file content). This reaches files whose relevance lives in comments,
+/// string literals, or test names rather than a symbol name — the seed-starvation
+/// tail that name matching alone misses. Pass an empty map for name-only seeding.
+#[must_use]
+pub fn seed_with_content(
+    ix: &Indexes,
+    req: &TaskRequest,
+    blobs: &HashMap<Hash, String>,
+) -> Vec<SeedTrace> {
+    seed_impl(ix, req, blobs)
+}
+
+fn seed_impl(ix: &Indexes, req: &TaskRequest, blobs: &HashMap<Hash, String>) -> Vec<SeedTrace> {
     let mut map: HashMap<Hash, SeedTrace> = HashMap::new();
 
     // ------------------------------------------------------------------
@@ -192,6 +220,79 @@ pub fn seed(ix: &Indexes, req: &TaskRequest) -> Vec<SeedTrace> {
                 .map(|s| s.name_path.clone())
                 .unwrap_or_default();
             upsert(&mut map, *id, name_path, SeedSource::Content, strength);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // (E) Content-grep seeds — match task tokens against raw file CONTENT
+    // ------------------------------------------------------------------
+    //
+    // Passes A–D key off symbol NAMES. But many tasks name a concept living in a
+    // file's *content* — a comment, a string literal, a test-fn name, a lint name
+    // ("minus sign", "char_lit_as_u8 lint", "stringify pretty-printer") — not in
+    // any symbol name. Those tasks seed nothing structurally while a content grep
+    // finds them; this is the dominant recall gap at scale. Grep each file's
+    // lowercased blob for task tokens and seed the innermost enclosing symbol at
+    // the first match (or the file's first symbol as a fallback) so the RIGHT file
+    // enters the packet. `blobs` is empty when the store has no file blobs (older
+    // extracts) → this pass is a no-op. Toggle off with `CODEDB_NO_CONTENT_GREP`.
+    let grep_enabled = std::env::var_os("CODEDB_NO_CONTENT_GREP").is_none();
+    if grep_enabled && !blobs.is_empty() {
+        // Deterministic file order (path asc) so seeds are stable across runs.
+        let mut files: Vec<(&str, &Hash)> = ix
+            .files
+            .iter()
+            .filter(|(fid, _)| blobs.contains_key(*fid))
+            .map(|(fid, f)| (f.path.as_str(), fid))
+            .collect();
+        files.sort_by(|a, b| a.0.cmp(b.0));
+
+        let mut total_hits = 0usize;
+        'tokens: for token in &tokens {
+            let mut per_token = 0usize;
+            for &(path, fid) in &files {
+                if per_token >= CONTENT_GREP_MAX_FILES_PER_TOKEN {
+                    break;
+                }
+                let Some(text) = blobs.get(fid) else {
+                    continue;
+                };
+                let Some(pos) = text.find(token.as_str()) else {
+                    continue;
+                };
+                let byte = u32::try_from(pos).unwrap_or(u32::MAX);
+                // Prefer the innermost enclosing symbol at the match; fall back to
+                // the file's first symbol so a content-matched file still seeds.
+                let sym = symbol_at(ix, path, byte)
+                    .items
+                    .into_iter()
+                    .next()
+                    .map(|h| (h.symbol, h.name_path))
+                    .or_else(|| {
+                        ix.ranges_by_file.get(fid).and_then(|v| v.first()).map(|e| {
+                            let np = ix
+                                .symbols
+                                .get(&e.symbol)
+                                .map(|s| s.name_path.clone())
+                                .unwrap_or_default();
+                            (e.symbol, np)
+                        })
+                    });
+                if let Some((symid, np)) = sym {
+                    upsert(
+                        &mut map,
+                        symid,
+                        np,
+                        SeedSource::Content,
+                        CONTENT_GREP_STRENGTH,
+                    );
+                    per_token += 1;
+                    total_hits += 1;
+                    if total_hits >= CONTENT_GREP_MAX_HITS {
+                        break 'tokens;
+                    }
+                }
+            }
         }
     }
 
@@ -769,6 +870,63 @@ mod tests {
             connect.source,
             SeedSource::Lexical,
             "the connect symbol must keep its Lexical name-match, not Content"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // (E) Content-grep seeds (file content, not symbol names)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn content_grep_seeds_file_from_a_comment_token() {
+        // "zephyr" appears ONLY in a comment in app.rs — no symbol is named
+        // zephyr. Name-only seeding cannot reach it; content-grep must, via the
+        // file blob, falling back to the file's first symbol when the match byte
+        // is outside any symbol range (a comment).
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        let store = tmp.path().join("store");
+        std::fs::create_dir_all(repo.join("src")).expect("mkdir");
+        std::fs::write(repo.join("src/lib.rs"), b"pub mod app;\n").expect("write lib");
+        let app = "// handle the zephyr protocol edge case\npub fn process_widget() {}\n";
+        std::fs::write(repo.join("src/app.rs"), app.as_bytes()).expect("write app");
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "user.email", "t@e.com"]);
+        git(&repo, &["config", "user.name", "T"]);
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "init"]);
+        extract_commit(&repo, "HEAD", &store).expect("extract");
+        resolve_snapshot(
+            &store,
+            ResolveOpts {
+                strict: false,
+                test_depth: 2,
+            },
+        )
+        .expect("resolve");
+        let root = read_current(&store).expect("read_current");
+        let os = ObjectStore::open(&store).expect("open store");
+        let ix = Indexes::build(&os, root).expect("build indexes");
+
+        let fid = *ix.path_to_file.get("src/app.rs").expect("app file id");
+        let mut blobs = HashMap::new();
+        blobs.insert(fid, app.to_lowercase());
+
+        let with = seed_with_content(&ix, &req_text("fix the zephyr protocol"), &blobs);
+        assert!(
+            with.iter()
+                .any(|s| s.source == SeedSource::Content && s.name_path.contains("process_widget")),
+            "content-grep must seed process_widget from the comment token 'zephyr'; got {:?}",
+            dbg_seeds(&with)
+        );
+
+        let without = seed(&ix, &req_text("fix the zephyr protocol"));
+        assert!(
+            !without
+                .iter()
+                .any(|s| s.name_path.contains("process_widget")),
+            "name-only seeding must NOT reach process_widget (no symbol named zephyr); got {:?}",
+            dbg_seeds(&without)
         );
     }
 

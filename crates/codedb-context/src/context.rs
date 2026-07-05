@@ -4,7 +4,7 @@
 //! over the requested snapshot, runs the full pipeline, assembles diagnostic
 //! [`ContextFlag`]s, and returns a [`ContextPacket`] ready for the caller.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use codedb_query::index::Indexes;
 use codedb_store::{Hash, ObjectStore, StoreError};
@@ -14,7 +14,7 @@ use crate::frontier::{frontier, Frontier, FRONTIER_MAX_DEPTH, FRONTIER_MAX_ITEMS
 use crate::pack::{pack, PackedWithMemory};
 use crate::packet::{ContextFlag, ContextPacket, FlagKind, SeedTrace, TaskRequest};
 use crate::rank::rank;
-use crate::seed::seed;
+use crate::seed::seed_with_content;
 
 /// Maximum number of skipped-edge flags emitted before summarizing.
 const MAX_SKIP_FLAGS: usize = 32;
@@ -127,7 +127,20 @@ pub fn context_for_task(
     // ------------------------------------------------------------------
     // 2. Seed.
     // ------------------------------------------------------------------
-    let seeds = seed(&ix, req);
+    // Prefetch file blobs (lowercased) so the seeder can grep file CONTENT, not
+    // just symbol names. Files whose blob is absent (extracted before blob
+    // storage) are skipped, so this degrades gracefully to name-only seeding.
+    let blobs: HashMap<Hash, String> = ix
+        .files
+        .iter()
+        .filter_map(|(fid, f)| {
+            os.get(f.blob)
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+                .map(|t| (*fid, t.to_lowercase()))
+        })
+        .collect();
+    let seeds = seed_with_content(&ix, req, &blobs);
 
     // ------------------------------------------------------------------
     // 3. Expand.
