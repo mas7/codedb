@@ -179,6 +179,7 @@ fn apply_block(wt: &Path, path: &str, search: &str, replace: &str) -> bool {
 fn run_cargo_test(wt: &Path, timeout: Duration) -> (bool, bool, String) {
     let mut child = match Command::new("cargo")
         .arg("test")
+        .args(["--lib", "--tests"]) // skip doctests (docs examples, not the fix's pass/fail signal)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .current_dir(wt)

@@ -621,10 +621,13 @@ pub fn apply_search_replace_and_test(
         std::fs::write(&file_path, new_content).map_err(BenchError::Io)?;
     }
 
-    // Run `cargo test` with a poll-and-kill timeout loop (mirrors apply_and_test).
+    // Run the test oracle with a poll-and-kill timeout loop (mirrors apply_and_test).
+    // `--lib --tests` skips doctests (docs examples ≠ the fix's pass/fail signal;
+    // see apply_and_test for the rationale).
     let _ = test_signal;
     let mut cmd = Command::new("cargo");
     cmd.arg("test")
+        .args(["--lib", "--tests"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .current_dir(&wt_path);

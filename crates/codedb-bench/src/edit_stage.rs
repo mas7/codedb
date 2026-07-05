@@ -260,11 +260,16 @@ pub fn apply_and_test(
     }
 
     // Build the test command.
-    // For both RepoDefault and CommitTests we run the full `cargo test` suite
-    // (cargo cannot scope tests to specific source files).
+    // Oracle = unit + integration tests (`--lib --tests`); doctests are SKIPPED.
+    // On the benchmark repos doctests are documentation examples — empirically
+    // ~100% of the test runtime but ~0% of a bug fix's pass/fail signal, which
+    // lives in the unit/integration tests. Running them per turn is pure overhead.
+    // (cargo still cannot scope by source file, so the whole unit+integration
+    // suite runs — the honest, arm-agnostic correctness oracle.)
     let _ = test_signal;
     let mut cmd = Command::new("cargo");
     cmd.arg("test")
+        .args(["--lib", "--tests"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .current_dir(&wt_path);
