@@ -383,6 +383,83 @@ pub fn bucket(task: &ReplayTask) -> SizeBucket {
 }
 
 // ---------------------------------------------------------------------------
+// P6: longitudinal_slope
+// ---------------------------------------------------------------------------
+
+/// Ordinary-least-squares slope of `y` over integer positions `0..y.len()`.
+///
+/// Deterministic. Returns `0.0` for fewer than two points or a degenerate
+/// x-variance. A task-N+1 < task-N (compounding) effect on served cost shows
+/// as a **negative** slope; a growing served recall shows as a **positive** slope.
+#[must_use]
+pub fn longitudinal_slope(y: &[f32]) -> f32 {
+    let n = y.len();
+    if n < 2 {
+        return 0.0;
+    }
+    let nf = n as f32;
+    let sum_x: f32 = (0..n).map(|i| i as f32).sum();
+    let sum_y: f32 = y.iter().sum();
+    let sum_xy: f32 = y.iter().enumerate().map(|(i, &v)| i as f32 * v).sum();
+    let sum_xx: f32 = (0..n).map(|i| (i as f32) * (i as f32)).sum();
+    let denom = nf * sum_xx - sum_x * sum_x;
+    if denom.abs() < f32::EPSILON {
+        return 0.0;
+    }
+    (nf * sum_xy - sum_x * sum_y) / denom
+}
+
+// ---------------------------------------------------------------------------
+// P6: served_cold_divergence
+// ---------------------------------------------------------------------------
+
+/// Jaccard divergence in `[0,1]` between the served packet's file set and the
+/// cold packet's file set: `1 - |cold ∩ served| / |cold ∪ served|`.
+///
+/// `0.0` = beliefs changed nothing about which files got served; `1.0` = disjoint.
+/// Both-empty is defined as `0.0`. Deterministic (`BTreeSet` over `PackedItem.file`).
+/// NOTE: this is a FILE-set metric; beliefs that only reorder items or add
+/// `ContextPacket.memory` fragments (no new file) register `0.0` here.
+#[must_use]
+pub fn served_cold_divergence(cold: &ContextPacket, served: &ContextPacket) -> f32 {
+    let cset: BTreeSet<&str> = cold.items.iter().map(|i| i.file.as_str()).collect();
+    let sset: BTreeSet<&str> = served.items.iter().map(|i| i.file.as_str()).collect();
+    if cset.is_empty() && sset.is_empty() {
+        return 0.0;
+    }
+    let inter = cset.intersection(&sset).count() as f32;
+    let uni = cset.union(&sset).count() as f32;
+    1.0 - inter / uni
+}
+
+// ---------------------------------------------------------------------------
+// P6: safety metrics (model-gated; recorded, verdict PendingModel under mock)
+// ---------------------------------------------------------------------------
+
+/// Number of edit turns beyond the first (rework). `0` for a one-shot pass.
+///
+/// Model-dependent: meaningful only under a real agentic editor. Under
+/// `MockEditor` (single-shot) this is always `0`.
+#[must_use]
+pub fn rework_turns(turns_used: u32) -> u32 {
+    turns_used.saturating_sub(1)
+}
+
+/// Whether an edit introduced a **silent regression**: the task's own target
+/// test passed, the parent test suite was green, and the post-edit suite is red.
+///
+/// Model-dependent (needs a real editor that mutates the tree and a full-suite
+/// pre/post run). Recorded for the model-gated safety verdict.
+#[must_use]
+pub fn silent_regression(
+    parent_suite_green: bool,
+    post_edit_suite_green: bool,
+    target_passed: bool,
+) -> bool {
+    target_passed && parent_suite_green && !post_edit_suite_green
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -947,5 +1024,128 @@ mod tests {
             leakage_flag: false,
         };
         assert_eq!(bucket(&task), SizeBucket::Large);
+    }
+
+    // ------------------------------------------------------------------
+    // P6: longitudinal_slope
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn longitudinal_slope_constant_is_zero() {
+        assert!((longitudinal_slope(&[5.0, 5.0, 5.0, 5.0]) - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn longitudinal_slope_strictly_decreasing_is_negative() {
+        let s = longitudinal_slope(&[100.0, 80.0, 60.0, 40.0]);
+        assert!(
+            s < 0.0,
+            "decreasing series must have negative slope, got {s}"
+        );
+    }
+
+    #[test]
+    fn longitudinal_slope_strictly_increasing_is_positive() {
+        let s = longitudinal_slope(&[0.1, 0.2, 0.3, 0.4]);
+        assert!(
+            s > 0.0,
+            "increasing series must have positive slope, got {s}"
+        );
+    }
+
+    #[test]
+    fn longitudinal_slope_under_two_points_is_zero() {
+        assert_eq!(longitudinal_slope(&[]), 0.0);
+        assert_eq!(longitudinal_slope(&[42.0]), 0.0);
+    }
+
+    // ------------------------------------------------------------------
+    // P6: served_cold_divergence
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn served_cold_divergence_identical_is_zero() {
+        let mk = |file: &str| ContextPacket {
+            task: "t".into(),
+            snapshot: "s".into(),
+            git_commit: "c".into(),
+            budget: 10,
+            used_tokens: 1,
+            truncated: false,
+            dropped_count: 0,
+            seeds: vec![],
+            items: vec![PackedItem {
+                symbol: Hash::of(file.as_bytes()),
+                name_path: "n".into(),
+                file: file.to_owned(),
+                byte_range: (0, 1),
+                mode: SliceMode::FullBody,
+                score: 1.0,
+                why: vec![],
+                est_tokens: 1,
+                text: None,
+            }],
+            flags: vec![],
+            advisory_seeds: vec![],
+            view_header: None,
+            memory: vec![],
+            mem_used_tokens: 0,
+            beliefs: vec![],
+            frontier: vec![],
+            contracts: vec![],
+        };
+        assert!((served_cold_divergence(&mk("a.rs"), &mk("a.rs")) - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn served_cold_divergence_disjoint_is_one() {
+        let mk = |file: &str| ContextPacket {
+            task: "t".into(),
+            snapshot: "s".into(),
+            git_commit: "c".into(),
+            budget: 10,
+            used_tokens: 1,
+            truncated: false,
+            dropped_count: 0,
+            seeds: vec![],
+            items: vec![PackedItem {
+                symbol: Hash::of(file.as_bytes()),
+                name_path: "n".into(),
+                file: file.to_owned(),
+                byte_range: (0, 1),
+                mode: SliceMode::FullBody,
+                score: 1.0,
+                why: vec![],
+                est_tokens: 1,
+                text: None,
+            }],
+            flags: vec![],
+            advisory_seeds: vec![],
+            view_header: None,
+            memory: vec![],
+            mem_used_tokens: 0,
+            beliefs: vec![],
+            frontier: vec![],
+            contracts: vec![],
+        };
+        assert!((served_cold_divergence(&mk("a.rs"), &mk("b.rs")) - 1.0).abs() < 1e-6);
+    }
+
+    // ------------------------------------------------------------------
+    // P6: rework_turns + silent_regression (model-gated shape)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn rework_turns_one_shot_is_zero() {
+        assert_eq!(rework_turns(1), 0);
+        assert_eq!(rework_turns(0), 0);
+        assert_eq!(rework_turns(3), 2);
+    }
+
+    #[test]
+    fn silent_regression_only_when_target_green_and_suite_breaks() {
+        assert!(silent_regression(true, false, true));
+        assert!(!silent_regression(true, true, true));
+        assert!(!silent_regression(true, false, false));
     }
 }
