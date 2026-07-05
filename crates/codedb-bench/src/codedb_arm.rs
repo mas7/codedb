@@ -7,6 +7,7 @@ use std::process::Command;
 use codedb_context::context::context_for_task;
 use codedb_context::frontier::FrontierDirection;
 use codedb_context::packet::{ContextPacket, SliceMode, TaskRequest};
+use codedb_query::index::Indexes;
 use codedb_resolve::Confidence;
 use codedb_store::StoreError;
 
@@ -85,8 +86,82 @@ pub fn codedb_arm(
     let req = build_request(task, budget, explicit_symbols, vec![], vec![], None);
     let packet = context_for_task(&snap.os, snap.root, &req)
         .map_err(|e: StoreError| BenchError::Io(std::io::Error::other(e.to_string())))?;
-    let result = result_from_packet(repo, parent_sha, &packet)?;
+    let mut result = result_from_packet(repo, parent_sha, &packet)?;
+    // Surface the module dependencies the surfaced code actually uses (imported
+    // symbols referenced in the code) — language-agnostic, from codedb's import
+    // facts. This points the model at the definitions it may need (e.g. the
+    // `Ref`/`Own` types in another file) instead of leaving it to guess.
+    if let Some(dep) = referenced_imports_item(&result.items, &snap.ix) {
+        result.total_tokens += dep.est_tokens;
+        result.items.push(dep);
+    }
     Ok(CodedbArm { result, packet })
+}
+
+/// True if `name` occurs in `text` as a standalone identifier (not as a substring
+/// of a larger word). Language-agnostic — identifiers are alphanumeric + `_` in
+/// every language codedb parses.
+fn contains_identifier(text: &str, name: &str) -> bool {
+    let bytes = text.as_bytes();
+    let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut from = 0;
+    while let Some(pos) = text[from..].find(name) {
+        let start = from + pos;
+        let end = start + name.len();
+        let before_ok = start == 0 || !is_ident(bytes[start - 1]);
+        let after_ok = end >= bytes.len() || !is_ident(bytes[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
+}
+
+/// Build a context block naming the imported symbols the surfaced code references
+/// (the import's local name appears as an identifier in a surfaced item), with
+/// where each is imported from. Returns `None` if nothing is referenced.
+///
+/// Language-agnostic: uses codedb's import facts + identifier presence, no
+/// per-language rules. Capped to bound noise.
+fn referenced_imports_item(items: &[SurfacedItem], ix: &Indexes) -> Option<SurfacedItem> {
+    use std::collections::BTreeMap;
+    const MAX_DEPS: usize = 15;
+    let mut deps: BTreeMap<String, String> = BTreeMap::new();
+    for item in items {
+        let Some(file_id) = ix.path_to_file.get(&item.file) else {
+            continue;
+        };
+        for imp in ix.imports.iter().filter(|i| i.file == *file_id) {
+            let name = imp.local_name.clone().unwrap_or_else(|| {
+                imp.imported_path
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or(&imp.imported_path)
+                    .to_owned()
+            });
+            if name.len() >= 2 && contains_identifier(&item.content, &name) {
+                deps.insert(name, imp.imported_path.clone());
+            }
+        }
+    }
+    if deps.is_empty() {
+        return None;
+    }
+    let mut txt = String::from(
+        "codedb module dependencies — imported symbols the surfaced code uses; their \
+         definitions live elsewhere and may matter for your edit (READ them if needed):\n",
+    );
+    for (name, path) in deps.iter().take(MAX_DEPS) {
+        txt.push_str(&format!("  {name} — from {path}\n"));
+    }
+    let est_tokens = count_tokens(txt.len() as u32);
+    Some(SurfacedItem {
+        file: "codedb: module dependencies".to_owned(),
+        byte_range: (0, 0),
+        est_tokens,
+        content: txt,
+    })
 }
 
 /// Build the `TaskRequest` shared by the cold and served arms.
