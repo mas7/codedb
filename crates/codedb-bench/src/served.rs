@@ -8,7 +8,10 @@ use codedb_context::advisory::{
 use codedb_resolve::Confidence;
 use codedb_store::Hash;
 
+use crate::ground_truth::GroundTruth;
+use crate::snapshot::ParentSnapshot;
 use crate::tokens::count_tokens;
+use crate::types::ReplayTask;
 
 /// Whether a longitudinal task is served cold (no accumulated beliefs) or
 /// served (beliefs deposited by prior tasks in the same touched area).
@@ -122,6 +125,53 @@ impl BeliefStore {
     }
 }
 
+/// Derive beliefs from a finished task's ground truth (pure — no model).
+///
+/// For each `name_path` in `gt.symbols`, resolve every matching symbol id via
+/// `snap.ix.by_name_path` (`HashMap<String, Vec<Hash>>`), map it to its owning
+/// file path (the scope), and emit a [`Deposit`] carrying the answer-scrubbed
+/// task intent. Deterministic: `gt.symbols` is a `BTreeSet`, resolved ids are
+/// sorted, and the output is stable-sorted + deduped before return.
+#[must_use]
+pub fn deposits_from_ground_truth(
+    gt: &GroundTruth,
+    task: &ReplayTask,
+    snap: &ParentSnapshot,
+) -> Vec<Deposit> {
+    let mut out: Vec<Deposit> = Vec::new();
+    for name_path in &gt.symbols {
+        let Some(ids) = snap.ix.by_name_path.get(name_path) else {
+            continue;
+        };
+        let mut ids_sorted: Vec<Hash> = ids.clone();
+        ids_sorted.sort();
+        for sym_id in ids_sorted {
+            let scope = snap
+                .ix
+                .symbols
+                .get(&sym_id)
+                .and_then(|s| snap.ix.files.get(&s.file))
+                .map(|f| f.path.clone());
+            if let Some(scope) = scope {
+                out.push(Deposit {
+                    scope,
+                    symbol: sym_id,
+                    name_path: name_path.clone(),
+                    intent: task.task_text.clone(),
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| {
+        a.scope
+            .cmp(&b.scope)
+            .then_with(|| a.symbol.cmp(&b.symbol))
+            .then_with(|| a.intent.cmp(&b.intent))
+    });
+    out.dedup();
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,5 +236,80 @@ mod tests {
     fn arm_labels_are_stable() {
         assert_eq!(ServeMode::Cold.arm_label(), "codedb-cold");
         assert_eq!(ServeMode::Served.arm_label(), "codedb-served");
+    }
+
+    #[test]
+    fn deposits_from_gt_map_each_symbol_to_its_file_scope() {
+        use crate::ground_truth::ground_truth;
+        use crate::replay::build_task;
+        use crate::snapshot::build_parent_snapshot;
+        use std::process::Command as Cmd;
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let repo = dir.path().to_path_buf();
+        let git = |a: &[&str]| {
+            assert!(Cmd::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(a)
+                .status()
+                .expect("git")
+                .success())
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "t@e.com"]);
+        git(&["config", "user.name", "T"]);
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(
+            repo.join("src/lib.rs"),
+            "/// c\npub fn compute() -> u32 { 1 }\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&[
+            "commit",
+            "-m",
+            "add compute function for calculation pipeline",
+        ]);
+        std::fs::write(
+            repo.join("src/lib.rs"),
+            "/// c\npub fn compute() -> u32 { 2 }\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&[
+            "commit",
+            "-m",
+            "change compute return value to new constant",
+        ]);
+        let child = String::from_utf8(
+            Cmd::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+
+        let task = build_task(&repo, &child).unwrap().unwrap();
+        let snap = build_parent_snapshot(&repo, &task.parent).unwrap();
+        let gt = ground_truth(&repo, &task, &snap).unwrap();
+        assert!(
+            !gt.symbols.is_empty(),
+            "precondition: compute is a gt symbol"
+        );
+
+        let deposits = deposits_from_ground_truth(&gt, &task, &snap);
+        assert!(
+            !deposits.is_empty(),
+            "each resolvable gt symbol yields a deposit"
+        );
+        assert!(deposits.iter().all(|d| d.scope == "src/lib.rs"));
+        assert!(deposits.iter().any(|d| d.name_path.contains("compute")));
+        assert_eq!(deposits, deposits_from_ground_truth(&gt, &task, &snap));
     }
 }
