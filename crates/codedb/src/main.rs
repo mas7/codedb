@@ -338,6 +338,15 @@ enum GateCmd {
         #[arg(long)]
         report: std::path::PathBuf,
     },
+    /// Evaluate a P6 longitudinal report against a pre-registered P6 gate config.
+    EvalP6 {
+        /// Path to the P6 gate config JSON.
+        #[arg(long)]
+        config: std::path::PathBuf,
+        /// Path to the `longitudinal_report.json`.
+        #[arg(long)]
+        report: std::path::PathBuf,
+    },
 }
 
 /// Phase 06 benchmark sub-commands.
@@ -375,6 +384,36 @@ enum BenchCmd {
         /// Path to a pre-registered `v1-gate-config.json`. When set, its BLAKE3
         /// hash is stamped into the report so `gate eval` admits it, and the run's
         /// `--budget` must match the config's `token_budget` (guards divergence).
+        #[arg(long)]
+        gate_config: Option<PathBuf>,
+    },
+    /// Run the P6 longitudinal served-vs-cold experiment and write results.
+    Longitudinal {
+        /// The git repository to replay.
+        #[arg(long)]
+        repo: PathBuf,
+        /// Maximum touched-area windows.
+        #[arg(long, default_value_t = 12)]
+        max_windows: usize,
+        /// Minimum positions per window.
+        #[arg(long, default_value_t = 3)]
+        min_window_len: usize,
+        /// Token budget per arm per position.
+        #[arg(long, default_value_t = 4000)]
+        budget: u32,
+        /// Belief sub-budget for the served arm (default: 15% of budget).
+        #[arg(long)]
+        mem_budget: Option<u32>,
+        /// Edit-stage seeds per (position, arm).
+        #[arg(long, default_value_t = 1)]
+        seeds: u32,
+        /// `cargo test` timeout in seconds.
+        #[arg(long, default_value_t = 120)]
+        test_timeout_secs: u64,
+        /// Output directory for `longitudinal_report.json`.
+        #[arg(long, default_value = "bench-out-p6")]
+        out: PathBuf,
+        /// Path to a pre-registered `p6-gate-config.json` (stamps its hash).
         #[arg(long)]
         gate_config: Option<PathBuf>,
     },
@@ -715,6 +754,67 @@ fn main() -> anyhow::Result<()> {
                 println!("{}", codedb_bench::report::render_table(&report));
                 println!("report written to: {}", out.display());
             }
+            BenchCmd::Longitudinal {
+                repo,
+                max_windows,
+                min_window_len,
+                budget,
+                mem_budget,
+                seeds,
+                test_timeout_secs,
+                out,
+                gate_config,
+            } => {
+                use codedb_bench::gate_p6::{
+                    assert_p6_split_honored, p6_config_hash, P6GateConfig,
+                };
+                use codedb_bench::longitudinal::{
+                    render_longitudinal_table, run_longitudinal, LongitudinalConfig,
+                };
+
+                let (gate_config_hash, gate_window_ids): (
+                    Option<String>,
+                    Option<std::collections::BTreeSet<String>>,
+                ) = match &gate_config {
+                    None => (None, None),
+                    Some(path) => {
+                        let bytes = std::fs::read(path)
+                            .with_context(|| format!("reading --gate-config {}", path.display()))?;
+                        let gc: P6GateConfig = serde_json::from_slice(&bytes)
+                            .with_context(|| format!("parsing --gate-config {}", path.display()))?;
+                        assert_p6_split_honored(&gc)
+                            .map_err(|e| anyhow::anyhow!("--gate-config split invalid: {e}"))?;
+                        if gc.token_budget != budget {
+                            anyhow::bail!(
+                                "--budget {budget} != gate config token_budget {}",
+                                gc.token_budget
+                            );
+                        }
+                        (
+                            Some(p6_config_hash(&gc).to_string()),
+                            Some(gc.gate_window_ids.clone()),
+                        )
+                    }
+                };
+
+                let cfg = LongitudinalConfig {
+                    repo: repo.clone(),
+                    max_windows,
+                    min_window_len,
+                    budget,
+                    mem_budget: mem_budget.or(Some(budget.saturating_mul(15) / 100)),
+                    seeds,
+                    test_timeout: Duration::from_secs(test_timeout_secs),
+                    gate_config_hash,
+                    gate_window_ids,
+                };
+
+                let mock = MockEditor::returning("");
+                let report = run_longitudinal(&cfg, &mock, &out)
+                    .with_context(|| format!("bench longitudinal failed for {}", repo.display()))?;
+                println!("{}", render_longitudinal_table(&report));
+                println!("longitudinal report written to: {}", out.display());
+            }
         },
         Cmd::Gate { gate_cmd } => match gate_cmd {
             GateCmd::Eval { config, report } => {
@@ -747,6 +847,38 @@ fn main() -> anyhow::Result<()> {
                 match decision.outcome {
                     Outcome::Pass => std::process::exit(0),
                     _ => std::process::exit(1),
+                }
+            }
+            GateCmd::EvalP6 { config, report } => {
+                use codedb_bench::gate_p6::{
+                    assert_p6_preregistration_immutable, assert_p6_split_honored, evaluate_p6,
+                    P6GateConfig, P6Verdict,
+                };
+                let cfg: P6GateConfig = serde_json::from_slice(
+                    &std::fs::read(&config)
+                        .with_context(|| format!("read {}", config.display()))?,
+                )
+                .with_context(|| "parse P6 gate config JSON")?;
+                let rep: codedb_bench::longitudinal::LongitudinalReport = serde_json::from_slice(
+                    &std::fs::read(&report)
+                        .with_context(|| format!("read {}", report.display()))?,
+                )
+                .with_context(|| "parse longitudinal report JSON")?;
+
+                if let Err(e) = assert_p6_split_honored(&cfg) {
+                    eprintln!("VOIDED RUN: split check failed: {e}");
+                    std::process::exit(2);
+                }
+                if let Err(e) = assert_p6_preregistration_immutable(&cfg, &rep) {
+                    eprintln!("VOIDED RUN: preregistration immutability check failed: {e}");
+                    std::process::exit(2);
+                }
+                let verdict = evaluate_p6(&cfg, &rep);
+                println!("P6 Verdict: {verdict:?}");
+                match verdict {
+                    P6Verdict::Pass => std::process::exit(0),
+                    P6Verdict::PendingModel(_) => std::process::exit(3),
+                    P6Verdict::Fail(_) | P6Verdict::Inconclusive(_) => std::process::exit(1),
                 }
             }
         },
