@@ -277,6 +277,14 @@ fn render_attempt_ledger(attempts: &[String]) -> String {
     s
 }
 
+/// Push a user message to the conversation AND log it verbatim to the transcript,
+/// so the FULL exchange the model sees (feedback, nudges, the failure ledger, READ
+/// replies) is debuggable after the fact — not just the model's own turns.
+fn push_user(messages: &mut Vec<(String, String)>, tr: &mut String, msg: String) {
+    tr.push_str(&format!("\n### served to model\n{msg}\n"));
+    messages.push(("user".to_owned(), msg));
+}
+
 /// Run the agentic edit loop for one (task, arm) pair.
 ///
 /// Creates a single git worktree at `parent_sha` whose edit state accumulates
@@ -339,7 +347,7 @@ pub fn run_agentic_edit(
     // and test outcome, so a run can be inspected turn-by-turn after the fact.
     let mut tr = String::new();
     tr.push_str(&format!(
-        "# Agentic transcript\n\ntask: {task_text}\nmax_turns: {max_turns}\ncontext_items: {}\n\n## Initial context\n{initial_context}\n",
+        "# Agentic transcript\n\ntask: {task_text}\nmax_turns: {max_turns}\ncontext_items: {}\n\n## System prompt\n{AGENTIC_SYSTEM_PROMPT}\n\n## Initial context\n{initial_context}\n",
         context_items.len()
     ));
 
@@ -403,7 +411,7 @@ pub fn run_agentic_edit(
                     }
                 }
             }
-            messages.push(("user".to_owned(), reply));
+            push_user(&mut messages, &mut tr, reply);
             continue;
         }
 
@@ -417,14 +425,15 @@ pub fn run_agentic_edit(
                 "[action] RESET — worktree restore {}\n",
                 if ok { "OK" } else { "FAILED" }
             ));
-            messages.push((
-                "user".to_owned(),
+            push_user(
+                &mut messages,
+                &mut tr,
                 format!(
                     "All changes discarded; every file is back to its original content. \
                      Take a DIFFERENT approach from here — a different function or idiom.{}",
                     render_attempt_ledger(&failed_attempts)
                 ),
-            ));
+            );
             continue;
         }
 
@@ -440,13 +449,14 @@ pub fn run_agentic_edit(
                 tr.push_str("[stop] stalled (no edit produced after nudges)\n");
                 break;
             }
-            messages.push((
-                "user".to_owned(),
+            push_user(
+                &mut messages,
+                &mut tr,
                 "You did not output a SEARCH/REPLACE block. Do NOT explain — output the \
                  exact edit NOW as one or more SEARCH/REPLACE blocks (or a READ line, or \
                  RESET). Follow the block format exactly."
                     .to_owned(),
-            ));
+            );
             continue;
         }
 
@@ -470,14 +480,15 @@ pub fn run_agentic_edit(
                 tr.push_str("[stop] stalled (repeated unappliable edits)\n");
                 break;
             }
-            messages.push((
-                "user".to_owned(),
+            push_user(
+                &mut messages,
+                &mut tr,
                 format!(
                     "SEARCH text not found in: {}. READ the file(s) for their exact current \
                      content and retry the edit.",
                     not_found.join(", ")
                 ),
-            ));
+            );
             continue;
         }
 
@@ -491,13 +502,14 @@ pub fn run_agentic_edit(
                 tr.push_str("[stop] stalled (oscillating into a previously-failed state)\n");
                 break;
             }
-            messages.push((
-                "user".to_owned(),
+            push_user(
+                &mut messages,
+                &mut tr,
                 "That edit reproduces a code state you already tried, whose tests failed. \
                  Do NOT repeat it. Make a substantially different fix, or output RESET on \
                  its own line to discard all changes and start over."
                     .to_owned(),
-            ));
+            );
             continue;
         }
 
@@ -535,15 +547,16 @@ pub fn run_agentic_edit(
         // A new attempt is progress, so reset the stall counter.
         failed_states.insert(fp);
         stall = 0;
-        messages.push((
-            "user".to_owned(),
+        push_user(
+            &mut messages,
+            &mut tr,
             format!(
                 "Tests did not pass. Output:\n{tail}\n{}\nRevise and continue with a \
                  DIFFERENT function or idiom (do not repeat a failed approach above). If \
                  stuck, output RESET on its own line to start over.",
                 render_attempt_ledger(&failed_attempts)
             ),
-        ));
+        );
     }
 
     // A recovered test is one that failed on some earlier round and passes on the
