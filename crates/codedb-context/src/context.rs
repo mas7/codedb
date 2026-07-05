@@ -9,15 +9,96 @@ use std::collections::HashSet;
 use codedb_query::index::Indexes;
 use codedb_store::{Hash, ObjectStore, StoreError};
 
-use crate::expand::{expand, SkipReason, MAX_DEPTH, MAX_FRONTIER};
+use crate::expand::{expand, Expansion, SkipReason, MAX_DEPTH, MAX_FRONTIER};
 use crate::frontier::{frontier, Frontier, FRONTIER_MAX_DEPTH, FRONTIER_MAX_ITEMS};
-use crate::pack::pack;
-use crate::packet::{ContextFlag, ContextPacket, FlagKind, TaskRequest};
+use crate::pack::{pack, PackedWithMemory};
+use crate::packet::{ContextFlag, ContextPacket, FlagKind, SeedTrace, TaskRequest};
 use crate::rank::rank;
 use crate::seed::seed;
 
 /// Maximum number of skipped-edge flags emitted before summarizing.
 const MAX_SKIP_FLAGS: usize = 32;
+
+/// Trace the seed→expand→pack→frontier pipeline to stderr (opt-in via
+/// `CODEDB_CTX_DEBUG`). Lets a single task be debugged without a model or the
+/// edit stage — shows which seeds were found, which edges the walk crossed
+/// (and whether they are cross-file), what got packed, and the frontier.
+fn debug_dump(
+    ix: &Indexes,
+    req: &TaskRequest,
+    seeds: &[SeedTrace],
+    exp: &Expansion,
+    packed: &PackedWithMemory,
+    front: &Frontier,
+) {
+    use std::collections::BTreeMap;
+    let file_of = |h: &Hash| -> Option<String> {
+        ix.symbols
+            .get(h)
+            .and_then(|s| ix.files.get(&s.file))
+            .map(|f| f.path.clone())
+    };
+    eprintln!("\n═══ CTX DEBUG · task={:?}", req.text);
+    eprintln!(
+        "  explicit_symbols({}): {:?}",
+        req.explicit_symbols.len(),
+        req.explicit_symbols
+    );
+    eprintln!("  SEEDS({}):", seeds.len());
+    for s in seeds {
+        eprintln!("    [{:?} {:.2}] {}", s.source, s.strength, s.name_path);
+    }
+    let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+    let mut cross_file = 0usize;
+    for c in &exp.candidates {
+        let to_file = file_of(&c.symbol);
+        for e in &c.why {
+            *kinds.entry(format!("{:?}", e.kind)).or_default() += 1;
+            if let (Some(ff), Some(tf)) = (file_of(&e.from), to_file.as_ref()) {
+                if &ff != tf {
+                    cross_file += 1;
+                }
+            }
+        }
+    }
+    eprintln!(
+        "  EXPAND: {} candidates, {} skipped, edge-kinds={:?}, cross-file-edges={}",
+        exp.candidates.len(),
+        exp.skipped.len(),
+        kinds,
+        cross_file
+    );
+    eprintln!(
+        "  PACKED({} items, truncated={}):",
+        packed.items.len(),
+        packed.truncated
+    );
+    for it in &packed.items {
+        let why: Vec<String> = it
+            .why
+            .iter()
+            .map(|e| {
+                let x = file_of(&e.from).is_some_and(|ff| ff != it.file);
+                format!("{:?}{}", e.kind, if x { "→Xfile" } else { "" })
+            })
+            .collect();
+        eprintln!(
+            "    score={:.2} {} [{}] why=[{}]",
+            it.score,
+            it.file,
+            it.name_path,
+            why.join(", ")
+        );
+    }
+    eprintln!("  FRONTIER({} items):", front.items.len());
+    for fi in &front.items {
+        eprintln!(
+            "    {:?} d{} {} ({})",
+            fi.direction, fi.depth, fi.name_path, fi.file
+        );
+    }
+    eprintln!("═══ /CTX DEBUG");
+}
 
 /// Build a [`ContextPacket`] for the given `req` over the snapshot rooted at `root`.
 ///
@@ -80,6 +161,13 @@ pub fn context_for_task(
             truncated: false,
         }
     };
+
+    // Debug observability (opt-in via CODEDB_CTX_DEBUG) — dumps the whole
+    // seed→expand→pack→frontier pipeline to stderr so a single task can be
+    // traced without a model or the edit stage. Zero cost when the var is unset.
+    if std::env::var_os("CODEDB_CTX_DEBUG").is_some() {
+        debug_dump(&ix, req, &seeds, &exp, &packed, &front);
+    }
 
     // ------------------------------------------------------------------
     // 6. Flags.
