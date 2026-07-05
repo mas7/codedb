@@ -56,6 +56,27 @@ pub fn belief_live_status(belief: &Belief, ix: &Indexes) -> BeliefStatus {
     if belief.freshness.status == BeliefStatus::Killed {
         return BeliefStatus::Killed;
     }
+    // FailureFact: warn-until-hazard-gone (§4a R-5). Presence-driven, NOT
+    // content/pass-fail — the pitfall stays live while the hazard site (and its
+    // catching test, if any) exist; a body edit does not clear it, only
+    // structural removal does.
+    if belief.kind == BeliefKind::FailureFact {
+        let hazard_present = !belief.anchor.symbols.is_empty()
+            && belief
+                .anchor
+                .symbols
+                .iter()
+                .all(|h| ix.symbols.contains_key(h));
+        let test_present = belief
+            .anchor
+            .test
+            .is_none_or(|t| ix.symbols.contains_key(&t));
+        return if hazard_present && test_present {
+            BeliefStatus::Fresh
+        } else {
+            BeliefStatus::Stale
+        };
+    }
     match belief.freshness.source {
         FreshnessSource::AnchorHash => {
             let all_present = !belief.anchor.symbols.is_empty()
@@ -498,6 +519,56 @@ mod tests {
         assert!(
             !cold.items.iter().any(|it| it.symbol == record_sym),
             "without memory the site stays hidden"
+        );
+    }
+
+    fn failure_fact_on(sym: Hash, test: Option<Hash>, stamp: Hash) -> Belief {
+        let anchor = BeliefAnchor {
+            symbols: vec![sym],
+            edge: None,
+            test,
+        };
+        Belief {
+            belief_id: Belief::compute_belief_id(&BeliefKind::FailureFact, "hazard", &anchor),
+            kind: BeliefKind::FailureFact,
+            claim: "hazard".into(),
+            anchor,
+            tier: Tier::TestVerified,
+            freshness: BeliefFreshness {
+                source: FreshnessSource::AnchorHash,
+                stamp,
+                status: BeliefStatus::Fresh,
+            },
+            provenance: BeliefProvenance {
+                task_id: String::new(),
+                mode: BeliefMode::AfterN,
+                seen_count: 1,
+            },
+        }
+    }
+
+    #[test]
+    fn failure_fact_fresh_while_hazard_present_regardless_of_body_edit() {
+        let (_tmp, ix) = build_ix();
+        let record_sym = *ix
+            .by_name
+            .get("record")
+            .and_then(|v| v.first())
+            .expect("record");
+        // A STALE content stamp (as if the body changed) — a FailureFact stays Fresh:
+        // warn-until-hazard-gone is presence-driven, not content-driven.
+        let b = failure_fact_on(record_sym, None, Hash::of(b"stale-body"));
+        assert_eq!(belief_live_status(&b, &ix), BeliefStatus::Fresh);
+    }
+
+    #[test]
+    fn failure_fact_stale_when_hazard_symbol_gone() {
+        let (_tmp, ix) = build_ix();
+        let b = failure_fact_on(Hash::of(b"gone"), None, Hash::of(b"s"));
+        assert_eq!(
+            belief_live_status(&b, &ix),
+            BeliefStatus::Stale,
+            "hazard gone → withheld"
         );
     }
 }
