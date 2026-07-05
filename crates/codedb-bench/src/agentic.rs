@@ -266,7 +266,9 @@ fn extract_key_error(tail: &str) -> String {
 /// so the model gets a structured failure memory each turn instead of only the
 /// raw compiler dump. Empty when nothing has failed yet.
 fn render_attempt_ledger(attempts: &[String]) -> String {
-    if attempts.is_empty() {
+    // A/B toggle: CODEDB_NO_LEDGER=1 suppresses the ledger so the model gets only
+    // the raw cargo output (the pre-ledger behavior), to measure the ledger's effect.
+    if attempts.is_empty() || std::env::var_os("CODEDB_NO_LEDGER").is_some() {
         return String::new();
     }
     let mut s =
@@ -547,14 +549,19 @@ pub fn run_agentic_edit(
         // A new attempt is progress, so reset the stall counter.
         failed_states.insert(fp);
         stall = 0;
+        let ledger = render_attempt_ledger(&failed_attempts);
+        let guidance = if ledger.is_empty() {
+            "Revise and continue."
+        } else {
+            "Revise and continue with a DIFFERENT function or idiom (do not repeat a \
+             failed approach above)."
+        };
         push_user(
             &mut messages,
             &mut tr,
             format!(
-                "Tests did not pass. Output:\n{tail}\n{}\nRevise and continue with a \
-                 DIFFERENT function or idiom (do not repeat a failed approach above). If \
-                 stuck, output RESET on its own line to start over.",
-                render_attempt_ledger(&failed_attempts)
+                "Tests did not pass. Output:\n{tail}\n{ledger}\n{guidance} If stuck, output \
+                 RESET on its own line to start over."
             ),
         );
     }
