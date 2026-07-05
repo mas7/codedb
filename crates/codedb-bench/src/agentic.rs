@@ -48,6 +48,12 @@ After each edit the test suite runs automatically and you receive the result. If
 tests fail, read the output, revise, and continue. You decide how many turns you \
 need — the loop ends on its own once tests pass.
 
+Make the SMALLEST change that makes the failing tests pass: change the fewest lines \
+possible — often a single expression, attribute, or `#[cfg(...)]` predicate at the \
+exact failing site. Do NOT refactor, consolidate macros, rename, or restructure \
+code the task does not require; broad rewrites usually break compilation. Prefer \
+the one-line fix at the precise site over a larger change elsewhere.
+
 Never resubmit an edit that already failed. If you are stuck on the current \
 (already-edited) code and cannot find a better fix from here, output a single line \
 RESET to discard ALL of your changes and start over from the original files.
@@ -368,6 +374,12 @@ pub fn run_agentic_edit(
     //  - `stall`         = consecutive non-progress turns; a genuinely new attempt
     //    (READ, RESET, or a not-yet-seen failing state) resets it to 0.
     const MAX_STALL: u32 = 2;
+    // Consecutive READ-only turns tolerated before the loop stops rewarding reads
+    // and requires an edit. A model that keeps reading without editing burns the
+    // turn budget (seen post-RESET in 7fe62b51/efdb11a2); reading is progress only
+    // up to a point. Reset to 0 whenever the model attempts an edit.
+    const MAX_READS_WITHOUT_EDIT: u32 = 3;
+    let mut reads_without_edit: u32 = 0;
     let mut touched: BTreeSet<String> = BTreeSet::new();
     let mut failed_states: HashSet<u64> = HashSet::new();
     let mut stall: u32 = 0;
@@ -398,6 +410,27 @@ pub fn run_agentic_edit(
         // Reading is progress (the model is gathering context), so reset stall.
         let reads = parse_read_requests(&resp);
         if !reads.is_empty() {
+            reads_without_edit += 1;
+            if reads_without_edit > MAX_READS_WITHOUT_EDIT {
+                // The model keeps reading without ever editing — stop rewarding it
+                // and require an edit (the contents are already in the transcript).
+                stall += 1;
+                tr.push_str(&format!(
+                    "[action] READ (excessive: {reads_without_edit} read-only turns, no edit) — requiring an edit\n"
+                ));
+                if stall >= MAX_STALL {
+                    tr.push_str("[stop] stalled (kept reading without editing)\n");
+                    break;
+                }
+                push_user(
+                    &mut messages,
+                    &mut tr,
+                    "You have read enough — the file contents are already above. Do NOT READ \
+                     again. Output your minimal SEARCH/REPLACE edit NOW."
+                        .to_owned(),
+                );
+                continue;
+            }
             stall = 0;
             tr.push_str(&format!("[action] READ {reads:?}\n"));
             let mut reply = String::new();
@@ -431,8 +464,10 @@ pub fn run_agentic_edit(
                 &mut messages,
                 &mut tr,
                 format!(
-                    "All changes discarded; every file is back to its original content. \
-                     Take a DIFFERENT approach from here — a different function or idiom.{}",
+                    "All changes discarded; every file is back to its ORIGINAL content. Choose a \
+                     DIFFERENT and SMALLER edit than before — the minimal change at the exact \
+                     failing site. If you are unsure of the exact current lines, READ the file \
+                     ONCE, then output your edit as a SEARCH/REPLACE block.{}",
                     render_attempt_ledger(&failed_attempts)
                 ),
             );
@@ -461,6 +496,10 @@ pub fn run_agentic_edit(
             );
             continue;
         }
+
+        // The model is attempting an edit (not looping on reads) — refresh the
+        // read budget so a later, post-edit re-read is allowed again.
+        reads_without_edit = 0;
 
         // Apply every block; collect any whose SEARCH was not found.
         let mut not_found: Vec<String> = Vec::new();
