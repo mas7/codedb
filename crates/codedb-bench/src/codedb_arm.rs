@@ -5,6 +5,7 @@ use std::path::Path;
 use std::process::Command;
 
 use codedb_context::context::context_for_task;
+use codedb_context::frontier::FrontierDirection;
 use codedb_context::packet::{ContextPacket, SliceMode, TaskRequest};
 use codedb_resolve::Confidence;
 use codedb_store::StoreError;
@@ -154,10 +155,37 @@ pub(crate) fn result_from_packet(
         surfaced_files.insert(pi.file.clone());
         surfaced_symbols.insert(pi.name_path.clone());
     }
+
+    // Serve codedb's computed blast radius (who-calls / depends-on) as an explicit
+    // context block. Without this the frontier is computed + measured but never
+    // shown to the model — the point of P1 is lost at the prompt boundary.
+    let mut extra_tokens = 0u32;
+    if !packet.frontier.is_empty() {
+        let mut txt = String::from(
+            "codedb blast radius for the seeded code — structural connections. \
+             Changing a symbol may require changing what connects to it:\n",
+        );
+        for fi in &packet.frontier {
+            let rel = match fi.direction {
+                FrontierDirection::Upstream => "USED BY (caller — a change here may break it)",
+                FrontierDirection::Downstream => "DEPENDS ON",
+            };
+            txt.push_str(&format!("  {} — {} [{}]\n", fi.name_path, rel, fi.file));
+        }
+        let est_tokens = count_tokens(txt.len() as u32);
+        extra_tokens += est_tokens;
+        items.push(SurfacedItem {
+            file: "codedb: blast radius".to_owned(),
+            byte_range: (0, 0),
+            est_tokens,
+            content: txt,
+        });
+    }
+
     Ok(ContextResult {
         arm: "codedb".to_owned(),
         items,
-        total_tokens: packet.used_tokens,
+        total_tokens: packet.used_tokens + extra_tokens,
         surfaced_files,
         surfaced_symbols,
     })

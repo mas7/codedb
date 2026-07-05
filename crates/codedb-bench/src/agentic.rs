@@ -238,6 +238,45 @@ fn render_context(task_text: &str, items: &[SurfacedItem]) -> String {
     buf
 }
 
+/// Distil the first compiler error (its diagnostic line plus any
+/// `expected … found …` hint) from a `cargo test` tail into one compact line for
+/// the failed-attempts ledger. Falls back to a generic message if none is found.
+fn extract_key_error(tail: &str) -> String {
+    let mut lines = tail.lines();
+    while let Some(l) = lines.next() {
+        let t = l.trim();
+        if t.starts_with("error[") || (t.starts_with("error:") && !t.contains("could not compile"))
+        {
+            let mut out = t.to_owned();
+            for follow in lines.by_ref().take(8) {
+                let f = follow.trim();
+                if f.contains("expected") && f.contains("found") {
+                    out.push_str(" — ");
+                    out.push_str(f);
+                    break;
+                }
+            }
+            return out;
+        }
+    }
+    "tests failed".to_owned()
+}
+
+/// Render the accumulated failed attempts as an explicit "do not repeat" block,
+/// so the model gets a structured failure memory each turn instead of only the
+/// raw compiler dump. Empty when nothing has failed yet.
+fn render_attempt_ledger(attempts: &[String]) -> String {
+    if attempts.is_empty() {
+        return String::new();
+    }
+    let mut s =
+        String::from("\nAPPROACHES ALREADY TRIED AND FAILED — do NOT repeat any of these:\n");
+    for (i, a) in attempts.iter().enumerate() {
+        s.push_str(&format!("  {}. {}\n", i + 1, a));
+    }
+    s
+}
+
 /// Run the agentic edit loop for one (task, arm) pair.
 ///
 /// Creates a single git worktree at `parent_sha` whose edit state accumulates
@@ -329,6 +368,9 @@ pub fn run_agentic_edit(
     let mut ever_failed: BTreeSet<String> = BTreeSet::new();
     let mut last_passing: BTreeSet<String> = BTreeSet::new();
     let mut test_rounds: u32 = 0;
+    // Structured failure memory served back each turn: "edited X → <error>", so the
+    // model gets an explicit "do not repeat" signal, not just the raw cargo dump.
+    let mut failed_attempts: Vec<String> = Vec::new();
 
     for turn in 0..max_turns.max(1) {
         let resp = editor.chat(&messages)?;
@@ -377,9 +419,11 @@ pub fn run_agentic_edit(
             ));
             messages.push((
                 "user".to_owned(),
-                "All changes discarded; every file is back to its original content. \
-                 Take a different approach from here."
-                    .to_owned(),
+                format!(
+                    "All changes discarded; every file is back to its original content. \
+                     Take a DIFFERENT approach from here — a different function or idiom.{}",
+                    render_attempt_ledger(&failed_attempts)
+                ),
             ));
             continue;
         }
@@ -462,6 +506,15 @@ pub fn run_agentic_edit(
         }
         // Record which named tests failed this round (for R1 recovery detection).
         ever_failed.extend(failing_tests(&tail));
+        // Distil this failure into the "already tried" ledger: which files were
+        // edited + the key compiler error. Served explicitly below so the model
+        // stops repeating the same failing approach.
+        let edited: Vec<&str> = blocks.iter().map(|b| b.path.as_str()).collect();
+        failed_attempts.push(format!(
+            "edited {} → {}",
+            edited.join(", "),
+            extract_key_error(&tail)
+        ));
         // New failing state: record it (to catch later oscillation) and keep going.
         // A new attempt is progress, so reset the stall counter.
         failed_states.insert(fp);
@@ -469,8 +522,10 @@ pub fn run_agentic_edit(
         messages.push((
             "user".to_owned(),
             format!(
-                "Tests did not pass. Output:\n{tail}\n\nRevise and continue. If you are \
-                 stuck from here, output RESET on its own line to start over."
+                "Tests did not pass. Output:\n{tail}\n{}\nRevise and continue with a \
+                 DIFFERENT function or idiom (do not repeat a failed approach above). If \
+                 stuck, output RESET on its own line to start over.",
+                render_attempt_ledger(&failed_attempts)
             ),
         ));
     }
