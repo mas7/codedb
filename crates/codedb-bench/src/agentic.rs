@@ -430,8 +430,24 @@ pub fn run_agentic_edit(
 
         let blocks = parse_search_replace(&resp);
         if blocks.is_empty() {
-            tr.push_str("[action] NONE (no READ request, no SEARCH/REPLACE block) — stopping\n");
-            break;
+            // The model produced neither a READ nor a valid edit block — usually it
+            // wrote a plan in prose. Nudge it to emit the actual edit rather than
+            // quitting the whole run (a real fragility: one prose turn ended the arm
+            // with zero edits).
+            stall += 1;
+            tr.push_str("[action] NONE (prose, no edit block) — nudging for the edit\n");
+            if stall >= MAX_STALL {
+                tr.push_str("[stop] stalled (no edit produced after nudges)\n");
+                break;
+            }
+            messages.push((
+                "user".to_owned(),
+                "You did not output a SEARCH/REPLACE block. Do NOT explain — output the \
+                 exact edit NOW as one or more SEARCH/REPLACE blocks (or a READ line, or \
+                 RESET). Follow the block format exactly."
+                    .to_owned(),
+            ));
+            continue;
         }
 
         // Apply every block; collect any whose SEARCH was not found.
