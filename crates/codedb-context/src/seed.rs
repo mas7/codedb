@@ -1,10 +1,13 @@
 //! Seed derivation: converts a [`TaskRequest`] into an initial set of [`SeedTrace`] symbols.
 //!
-//! The seeding pipeline runs three passes in order:
+//! The seeding pipeline runs four passes in order:
 //!
 //! 1. **Explicit** — symbols named directly in [`TaskRequest::explicit_symbols`].
 //! 2. **Cursor** — the innermost symbol at the editor cursor position.
 //! 3. **Lexical** — tokens from [`TaskRequest::text`] matched against symbol names.
+//! 4. **Content** — tokens from [`TaskRequest::text`] matched against *sub-words*
+//!    of symbol names (the whole-name Lexical pass misses "backtrace" inside
+//!    `backtrace_capture`). Widens the door to close symbol-name starvation.
 //!
 //! Results are de-duplicated by symbol [`Hash`] (keeping the MAX strength),
 //! sorted by `(strength desc, name_path asc)` for determinism, and capped at
@@ -23,6 +26,15 @@ use crate::packet::{SeedSource, SeedTrace, TaskRequest};
 
 /// Maximum number of seed traces returned by [`seed`].
 pub const MAX_SEEDS: usize = 24;
+
+/// A reference token whose enclosing-symbol posting list is larger than this is
+/// too common to locate anything (e.g. `new`, `error`, `self`); the
+/// reference-content pass skips it rather than flooding the seed set.
+const CONTENT_MAX_POSTING: usize = 32;
+
+/// Strength floor for reference-content seeds. Kept strictly below the lexical
+/// band so a body reference never outranks a symbol-name match.
+const CONTENT_MIN_STRENGTH: f32 = 0.2;
 
 // ---------------------------------------------------------------------------
 // Stopwords
@@ -43,8 +55,8 @@ static STOPWORDS: &[&str] = &[
 /// Derive an initial set of [`SeedTrace`]s from a [`TaskRequest`] using the
 /// structural indexes.
 ///
-/// The function runs three passes (Explicit, Cursor, Lexical), merges results
-/// by symbol hash (keeping the max strength), sorts by `(strength desc,
+/// The function runs four passes (Explicit, Cursor, Lexical, Content), merges
+/// results by symbol hash (keeping the max strength), sorts by `(strength desc,
 /// name_path asc)`, and caps at [`MAX_SEEDS`].
 #[must_use]
 pub fn seed(ix: &Indexes, req: &TaskRequest) -> Vec<SeedTrace> {
@@ -127,6 +139,59 @@ pub fn seed(ix: &Indexes, req: &TaskRequest) -> Vec<SeedTrace> {
                     .unwrap_or_else(|| token.clone());
                 upsert(&mut map, id, name_path, SeedSource::Lexical, strength);
             }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // (D) Content seeds — match task tokens against symbol-name sub-words
+    // ------------------------------------------------------------------
+    //
+    // The lexical pass (C) only matches a task token against a *whole* symbol
+    // name, so it starves whenever the task names a *sub-word* of a multi-word
+    // symbol ("backtrace" vs `backtrace_capture`, "downcast" vs `downcast_ref`,
+    // "fmt" vs `Display::fmt`). Here we tokenize each symbol name with the SAME
+    // tokenizer as the task text (camelCase / `snake_case` split identically)
+    // and seed any symbol sharing a token, at a strength strictly below the
+    // whole-name lexical band. `upsert` keeps the max, so a symbol also reached
+    // by a stronger Explicit/Cursor/Lexical source is never downgraded.
+    //
+    // (A future increment will add body-reference seeding — task token matched
+    // against identifiers referenced inside a symbol's body — which additionally
+    // needs range-containment attribution, since the extractor leaves most
+    // `RefOccurrenceFact::enclosing_symbol` values `None`.)
+    // Ablation lever (mirrors `CODEDB_NO_LEDGER` in the bench): set
+    // `CODEDB_NO_CONTENT_SEED` to skip this pass and measure the seed door with
+    // whole-name lexical matching only.
+    let content_enabled = std::env::var_os("CODEDB_NO_CONTENT_SEED").is_none();
+
+    let mut nametok_to_ids: HashMap<String, HashSet<Hash>> = HashMap::new();
+    if content_enabled {
+        for (id, sym) in &ix.symbols {
+            for tok in tokenize(&sym.name) {
+                nametok_to_ids.entry(tok).or_default().insert(*id);
+            }
+        }
+    }
+
+    for token in &tokens {
+        let Some(ids) = nametok_to_ids.get(token) else {
+            continue;
+        };
+        // A token shared by very many names carries no locating signal; skip it
+        // rather than flood the seed set.
+        if ids.len() > CONTENT_MAX_POSTING {
+            continue;
+        }
+        // Rarer name sub-words locate more precisely; the band is capped at 0.5,
+        // below the lexical band (0.3–0.7).
+        let strength = (0.5 - 0.1 * (ids.len() as f32).log2()).clamp(CONTENT_MIN_STRENGTH, 0.5);
+        for id in ids {
+            let name_path = ix
+                .symbols
+                .get(id)
+                .map(|s| s.name_path.clone())
+                .unwrap_or_default();
+            upsert(&mut map, *id, name_path, SeedSource::Content, strength);
         }
     }
 
@@ -597,6 +662,113 @@ mod tests {
             "posting_len=2 must be weaker than posting_len=1: {} vs {}",
             strength_2,
             expected_strength_unique
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // (D) Content seeds — tokenized names (D1) + unresolved refs (D2)
+    // -----------------------------------------------------------------------
+
+    /// A minimal [`TaskRequest`] carrying only free text (the common shape for
+    /// the Content-pass tests).
+    fn req_text(text: &str) -> TaskRequest {
+        TaskRequest {
+            text: text.to_owned(),
+            cursor: None,
+            explicit_symbols: vec![],
+            token_budget: 4096,
+            confidence_floor: codedb_resolve::Confidence::Textual,
+            memory_budget: None,
+            advisory_candidates: vec![],
+            memory_fragments: vec![],
+            reclaim_mem: false,
+            want_frontier: false,
+            beliefs: vec![],
+            proposed_change: None,
+        }
+    }
+
+    fn dbg_seeds(seeds: &[SeedTrace]) -> Vec<(String, SeedSource, f32)> {
+        seeds
+            .iter()
+            .map(|s| (s.name_path.clone(), s.source, s.strength))
+            .collect()
+    }
+
+    /// Fixture for the Content pass: `backtrace_capture` is a multi-word symbol
+    /// name, so a task sub-word ("backtrace") that is not the whole name must
+    /// still seed it.
+    fn build_content_fixture() -> (tempfile::TempDir, ObjectStore, Hash) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        let store = tmp.path().join("store");
+        std::fs::create_dir_all(repo.join("src")).expect("mkdir src");
+
+        std::fs::write(repo.join("src/lib.rs"), b"pub mod app;\n").expect("write lib.rs");
+        std::fs::write(
+            repo.join("src/app.rs"),
+            b"pub fn backtrace_capture() {}\n\
+              pub fn render_html_page() {}\n",
+        )
+        .expect("write app.rs");
+
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "user.email", "t@e.com"]);
+        git(&repo, &["config", "user.name", "T"]);
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "init"]);
+
+        extract_commit(&repo, "HEAD", &store).expect("extract");
+        resolve_snapshot(
+            &store,
+            ResolveOpts {
+                strict: false,
+                test_depth: 2,
+            },
+        )
+        .expect("resolve");
+
+        let root = read_current(&store).expect("read_current");
+        let os = ObjectStore::open(&store).expect("open store");
+        (tmp, os, root)
+    }
+
+    #[test]
+    fn content_name_subword_seeds_multiword_symbol() {
+        // Task says "backtrace"; the symbol is `backtrace_capture`. Whole-name
+        // lexical seeding misses it ("backtrace" != "backtrace_capture"); the
+        // Content pass matches the name sub-word (D1).
+        let (_tmp, os, root) = build_content_fixture();
+        let ix = Indexes::build(&os, root).expect("build indexes");
+
+        let seeds = seed(&ix, &req_text("improve backtrace handling"));
+
+        let hit = seeds
+            .iter()
+            .find(|s| s.source == SeedSource::Content && s.name_path.contains("backtrace_capture"));
+        assert!(
+            hit.is_some(),
+            "expected a Content seed for backtrace_capture via name sub-word; seeds: {:?}",
+            dbg_seeds(&seeds)
+        );
+    }
+
+    #[test]
+    fn content_seed_is_weaker_than_a_name_match_for_the_same_symbol() {
+        // `connect` is a whole symbol name (Lexical, 0.7) and also a Content name
+        // sub-word (0.5). `upsert` must keep the stronger Lexical source.
+        let (_tmp, os, root) = build_fixture();
+        let ix = Indexes::build(&os, root).expect("build indexes");
+
+        let seeds = seed(&ix, &req_text("connect"));
+        let connect = seeds
+            .iter()
+            .find(|s| s.name_path.contains("connect") && !s.name_path.contains("disconnect"))
+            .expect("connect symbol must be seeded");
+        assert_eq!(
+            connect.source,
+            SeedSource::Lexical,
+            "the connect symbol must keep its Lexical name-match, not Content"
         );
     }
 

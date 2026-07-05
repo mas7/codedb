@@ -74,13 +74,16 @@ pub fn codedb_arm(
     // symbol) seeds nothing and surfaces nothing — while the baselines' content
     // grep always finds a hit. Feeding these through `explicit_symbols` levels the
     // doorway; CodeDB's structural expansion then runs from the same start.
-    let explicit_symbols = crate::baseline::grep_seed_symbols(
-        repo,
-        parent_sha,
-        &task.task_text,
-        &snap,
-        GREP_SEED_MAX,
-    )?;
+    //
+    // This is a HARNESS crutch, not a library capability. Set `CODEDB_NO_GREP_SEED`
+    // to disable it and measure the library's *native* seeding (explicit + cursor
+    // + lexical whole-name + Content name-sub-word) standing on its own — the
+    // honest test of whether the shipped `codedb context` seed door is enough.
+    let explicit_symbols = if std::env::var_os("CODEDB_NO_GREP_SEED").is_some() {
+        Vec::new()
+    } else {
+        crate::baseline::grep_seed_symbols(repo, parent_sha, &task.task_text, &snap, GREP_SEED_MAX)?
+    };
 
     // Run context_for_task via the shared request builder + packet mapper.
     let req = build_request(task, budget, explicit_symbols, vec![], vec![], None);

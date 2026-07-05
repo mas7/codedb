@@ -65,6 +65,10 @@ pub enum SeedSource {
     Cursor,
     /// Discovered by a lexical / text-search heuristic.
     Lexical,
+    /// Discovered by matching a task *content token* against a *sub-word* of a
+    /// (multi-word) symbol name — a widening beyond the whole-name Lexical match,
+    /// to close symbol-name starvation (e.g. "backtrace" → `backtrace_capture`).
+    Content,
 }
 
 /// Traces one symbol back to its seed origin, with a strength score.
