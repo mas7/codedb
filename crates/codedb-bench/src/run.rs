@@ -330,7 +330,7 @@ pub fn run_benchmark(
 ///   that single run).
 /// - `timed_out` = any seed was killed by the timeout.
 #[allow(clippy::too_many_arguments)]
-fn run_edit_stage(
+pub(crate) fn run_edit_stage(
     repo: &Path,
     parent_sha: &str,
     test_signal: &crate::types::TestSignal,
