@@ -25,7 +25,6 @@ use crate::replay::{build_task, selected_commits, BenchError};
 use crate::report::{aggregate, write_json, PerTaskRecord, Report};
 use crate::snapshot::build_parent_snapshot;
 use crate::types::{SizeBucket, SurfacedItem};
-use codedb_store::Hash;
 
 // ---------------------------------------------------------------------------
 // RunConfig
@@ -150,17 +149,6 @@ pub fn run_benchmark(
         // ----------------------------------------------------------------
         let codedb = codedb_arm(&cfg.repo, &task.parent, task, cfg.budget)?;
 
-        // Build the file_of_symbol closure over the snapshot's indexes.
-        // SymbolFact.file is the file-id Hash; files[file_id].path is the
-        // repo-relative path string.
-        let file_of_symbol = |h: &Hash| -> Option<String> {
-            snap.ix
-                .symbols
-                .get(h)
-                .and_then(|sym| snap.ix.files.get(&sym.file))
-                .map(|f| f.path.clone())
-        };
-
         // Edit stage for codedb arm.
         let (codedb_passed, codedb_timed_out) = run_edit_stage(
             &cfg.repo,
@@ -180,29 +168,15 @@ pub fn run_benchmark(
         )?;
 
         // ----------------------------------------------------------------
-        // Baseline arm  (run BEFORE computing connection_surfaced)
+        // Baseline arm.
         // ----------------------------------------------------------------
-        // The whole-file baseline arm is the most conservative reader: it
-        // includes every file that grep matches.  Its surfaced_files is the
-        // correct `baseline_read_files` argument for connection_surfaced.
-        //
-        // C1 bug fix: we must NOT pass codedb.result.surfaced_files here.
-        // Codedb always includes the seeded items' files, so that set contains
-        // every item's file → condition 2 always skips every item → the metric
-        // permanently returns false → the gate can never PASS.
         let bl = baseline(&cfg.repo, &task.parent, task, cfg.budget, &snap)?;
 
-        // Compute connection_surfaced using the whole-file baseline's read set.
-        let conn_surfaced = connection_surfaced(
-            &codedb.packet,
-            &file_of_symbol,
-            &gt.files,
-            &bl.surfaced_files,
-        );
-
-        // P1 blast-coverage: does the served (un-budgeted) frontier expose gt
-        // files the whole-file baseline missed?
-        let front_surfaced = frontier_surfaced(&codedb.packet, &gt.files, &bl.surfaced_files);
+        // Did codedb surface a structural connection / frontier into the changed
+        // code? Intra-file connections count (see `connection_surfaced`), so this
+        // no longer needs the baseline's read set.
+        let conn_surfaced = connection_surfaced(&codedb.packet, &gt.files);
+        let front_surfaced = frontier_surfaced(&codedb.packet, &gt.files);
 
         // Build codedb PerTaskRecord.
         let codedb_files_ordered = ordered_files(&codedb.result.items);

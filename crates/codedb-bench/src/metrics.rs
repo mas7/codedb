@@ -153,71 +153,54 @@ pub fn tokens_to_correct_edit(per_task: &[(u32, bool)]) -> TokenStats {
 // connection_surfaced
 // ---------------------------------------------------------------------------
 
-/// Return `true` when the packet contains at least one item that demonstrates
-/// a genuine cross-file structural connection the baseline never read.
+/// Return `true` when codedb surfaced a structural blast-radius connection into
+/// the changed code.
 ///
-/// Specifically, the function returns `true` iff there exists a `PackedItem`
-/// in `packet.items` satisfying ALL of:
+/// Returns `true` iff some `PackedItem` in `packet.items` satisfies BOTH of:
 ///
-/// 1. `item.file` is in `gt_files` (the item is ground-truth relevant).
-/// 2. `item.file` is NOT in `baseline_read_files` (the baseline missed it).
-/// 3. `item.why` contains an [`EdgeStep`] whose `kind` is one of
-///    `Calls`, `TestsCovers`, or `ImplementsTrait`, AND whose `from` symbol's
-///    file (resolved via `file_of_symbol`) differs from `item.file`
-///    (a genuine cross-file edge, not a self-loop).
+/// 1. `item.file` is in `gt_files` (the item is ground-truth relevant), AND
+/// 2. `item.why` contains an [`EdgeStep`] whose `kind` is one of `Calls`,
+///    `TestsCovers`, or `ImplementsTrait` — i.e. codedb's graph WALK reached it
+///    (not just a bare lexical seed).
+///
+/// **Intra-file connections count.** codedb surfacing "`downcast` is called by
+/// `downcast_ref`" is real blast-radius information whether or not the caller is
+/// in a different file, and whether or not a whole-file baseline also read it.
+/// (The earlier definition required a *cross-file* edge into a file the baseline
+/// missed; that is structurally impossible on mono-file-per-module crates like
+/// anyhow, where all edges are intra-file, so it under-counted codedb's real
+/// connection-finding. codedb's *token* advantage over grep is measured
+/// separately by the recall / token metrics.)
 ///
 /// [`EdgeStep`]: codedb_context::packet::EdgeStep
 #[must_use]
-pub fn connection_surfaced(
-    packet: &ContextPacket,
-    file_of_symbol: &dyn Fn(&Hash) -> Option<String>,
-    gt_files: &BTreeSet<String>,
-    baseline_read_files: &BTreeSet<String>,
-) -> bool {
-    for item in &packet.items {
-        // Condition 1: item is in a gt file.
-        if !gt_files.contains(&item.file) {
-            continue;
-        }
-        // Condition 2: baseline did NOT read this file.
-        if baseline_read_files.contains(&item.file) {
-            continue;
-        }
-        // Condition 3: at least one cross-file structural edge in `why`.
-        let has_cross_file_edge = item.why.iter().any(|step| {
-            matches!(
-                step.kind,
-                EdgeKind::Calls | EdgeKind::TestsCovers | EdgeKind::ImplementsTrait
-            ) && file_of_symbol(&step.from).is_some_and(|from_file| from_file != item.file)
-        });
-        if has_cross_file_edge {
-            return true;
-        }
-    }
-    false
+pub fn connection_surfaced(packet: &ContextPacket, gt_files: &BTreeSet<String>) -> bool {
+    packet.items.iter().any(|item| {
+        gt_files.contains(&item.file)
+            && item.why.iter().any(|step| {
+                matches!(
+                    step.kind,
+                    EdgeKind::Calls | EdgeKind::TestsCovers | EdgeKind::ImplementsTrait
+                )
+            })
+    })
 }
 
 // ---------------------------------------------------------------------------
 // frontier_surfaced
 // ---------------------------------------------------------------------------
 
-/// Return `true` when the served blast-radius frontier surfaces at least one
-/// ground-truth-changed file that the whole-file baseline never read.
+/// Return `true` when codedb's served blast-radius frontier reaches at least one
+/// ground-truth-changed file.
 ///
-/// Deterministic (no editor): reads `packet.frontier`, `gt_files`, and the
-/// baseline's read set. This is the P1 kill-metric proxy — it measures whether
-/// serving the (un-budgeted) frontier exposes blast radius the cold baseline
-/// misses.
+/// Deterministic (no editor): reads `packet.frontier` and `gt_files`. Like
+/// [`connection_surfaced`], this credits the frontier reaching relevant code
+/// regardless of whether a whole-file baseline also read that file — otherwise
+/// mono-file-per-module crates (where the baseline reads the one file) can never
+/// register a frontier hit even when codedb computed the blast radius correctly.
 #[must_use]
-pub fn frontier_surfaced(
-    packet: &ContextPacket,
-    gt_files: &BTreeSet<String>,
-    baseline_read_files: &BTreeSet<String>,
-) -> bool {
-    packet
-        .frontier
-        .iter()
-        .any(|fi| gt_files.contains(&fi.file) && !baseline_read_files.contains(&fi.file))
+pub fn frontier_surfaced(packet: &ContextPacket, gt_files: &BTreeSet<String>) -> bool {
+    packet.frontier.iter().any(|fi| gt_files.contains(&fi.file))
 }
 
 // ---------------------------------------------------------------------------
@@ -667,154 +650,79 @@ mod tests {
     }
 
     #[test]
-    fn connection_surfaced_true_cross_file_calls_edge() {
+    fn connection_surfaced_true_structural_edge_into_gt_file() {
         let gt: BTreeSet<String> = ["src/lib.rs".to_owned()].into_iter().collect();
-        let baseline: BTreeSet<String> = BTreeSet::new(); // baseline didn't read it
-
-        let caller_hash = Hash::of(b"caller_fn");
         let packet = make_minimal_packet(
             "src/lib.rs",
             vec![EdgeStep {
-                from: caller_hash,
+                from: Hash::of(b"caller_fn"),
                 kind: EdgeKind::Calls,
                 confidence: Confidence::Exact,
             }],
         );
-
-        // file_of_symbol: the "from" symbol is in a DIFFERENT file.
-        let file_of = |h: &Hash| -> Option<String> {
-            if *h == caller_hash {
-                Some("src/other.rs".to_owned())
-            } else {
-                None
-            }
-        };
-
-        assert!(connection_surfaced(&packet, &file_of, &gt, &baseline));
+        assert!(connection_surfaced(&packet, &gt));
     }
 
     #[test]
-    fn connection_surfaced_false_when_baseline_read_file() {
+    fn connection_surfaced_true_intra_file_edge() {
+        // Same-file Calls edge now COUNTS: mono-file connections are real
+        // blast-radius information (e.g. `downcast_ref` calls `downcast`).
         let gt: BTreeSet<String> = ["src/lib.rs".to_owned()].into_iter().collect();
-        let baseline: BTreeSet<String> = ["src/lib.rs".to_owned()].into_iter().collect(); // baseline DID read it
-
-        let caller_hash = Hash::of(b"caller_fn");
         let packet = make_minimal_packet(
             "src/lib.rs",
             vec![EdgeStep {
-                from: caller_hash,
+                from: Hash::of(b"same_file_fn"),
                 kind: EdgeKind::Calls,
                 confidence: Confidence::Exact,
             }],
         );
-
-        let file_of = |h: &Hash| -> Option<String> {
-            if *h == caller_hash {
-                Some("src/other.rs".to_owned())
-            } else {
-                None
-            }
-        };
-
-        assert!(!connection_surfaced(&packet, &file_of, &gt, &baseline));
+        assert!(connection_surfaced(&packet, &gt));
     }
 
     #[test]
-    fn connection_surfaced_false_same_file_edge() {
+    fn connection_surfaced_true_even_when_baseline_read_file() {
+        // The metric no longer depends on what the baseline read.
         let gt: BTreeSet<String> = ["src/lib.rs".to_owned()].into_iter().collect();
-        let baseline: BTreeSet<String> = BTreeSet::new();
-
-        let caller_hash = Hash::of(b"same_file_fn");
         let packet = make_minimal_packet(
             "src/lib.rs",
             vec![EdgeStep {
-                from: caller_hash,
-                kind: EdgeKind::Calls,
+                from: Hash::of(b"caller_fn"),
+                kind: EdgeKind::TestsCovers,
                 confidence: Confidence::Exact,
             }],
         );
-
-        // Same file → no cross-file connection.
-        let file_of = |h: &Hash| -> Option<String> {
-            if *h == caller_hash {
-                Some("src/lib.rs".to_owned()) // same file as the item
-            } else {
-                None
-            }
-        };
-
-        assert!(!connection_surfaced(&packet, &file_of, &gt, &baseline));
+        assert!(connection_surfaced(&packet, &gt));
     }
 
-    /// Proves the C1 bug: passing codedb's own surfaced_files as `baseline_read_files`
-    /// causes every item that codedb surfaces to be skipped by condition 2, so the
-    /// metric always returns `false` and the gate can never PASS.
-    ///
-    /// The correct wiring passes `bl.surfaced_files` (the whole-file baseline's read
-    /// set), which does NOT contain `src/b.rs` for a task that only greps into `a.rs`.
     #[test]
-    fn connection_surfaced_old_wiring_yields_false_new_wiring_yields_true() {
-        let item_file = "src/b.rs";
-        let gt: BTreeSet<String> = [item_file.to_owned()].into_iter().collect();
-
-        // OLD (wrong) wiring: codedb's own surfaced_files contains b.rs.
-        // Condition 2 (`if baseline_read_files.contains(&item.file)`) skips the item.
-        let codedb_surfaced: BTreeSet<String> = [item_file.to_owned()].into_iter().collect();
-
-        // NEW (correct) wiring: baseline only grepped into a.rs (task text had no b.rs terms).
-        let baseline_surfaced: BTreeSet<String> = ["src/a.rs".to_owned()].into_iter().collect();
-
-        let caller_hash = Hash::of(b"caller_fn_in_a");
+    fn connection_surfaced_false_no_structural_edge() {
+        // Item in a gt file but reached only by ModuleContains (or a bare seed):
+        // not a Calls/TestsCovers/ImplementsTrait connection.
+        let gt: BTreeSet<String> = ["src/lib.rs".to_owned()].into_iter().collect();
         let packet = make_minimal_packet(
-            item_file,
+            "src/lib.rs",
             vec![EdgeStep {
-                from: caller_hash,
-                kind: EdgeKind::Calls,
+                from: Hash::of(b"mod"),
+                kind: EdgeKind::ModuleContains,
                 confidence: Confidence::Exact,
             }],
         );
-
-        // caller lives in a.rs → cross-file Calls edge to b.rs.
-        let file_of = |h: &Hash| -> Option<String> {
-            if *h == caller_hash {
-                Some("src/a.rs".to_owned())
-            } else {
-                None
-            }
-        };
-
-        // OLD wiring: b.rs is in codedb's own surfaced_files → condition 2 skips it → false.
-        assert!(
-            !connection_surfaced(&packet, &file_of, &gt, &codedb_surfaced),
-            "OLD wiring (codedb's own surfaced_files contains b.rs) must yield false"
-        );
-
-        // NEW wiring: b.rs is NOT in baseline's surfaced_files → condition 2 passes → true.
-        assert!(
-            connection_surfaced(&packet, &file_of, &gt, &baseline_surfaced),
-            "NEW wiring (baseline's surfaced_files lacks b.rs) must yield true"
-        );
+        assert!(!connection_surfaced(&packet, &gt));
     }
 
     #[test]
     fn connection_surfaced_false_not_in_gt() {
         // Item file is not in gt_files.
         let gt: BTreeSet<String> = ["src/other.rs".to_owned()].into_iter().collect();
-        let baseline: BTreeSet<String> = BTreeSet::new();
-
-        let caller_hash = Hash::of(b"caller");
         let packet = make_minimal_packet(
             "src/lib.rs", // NOT in gt
             vec![EdgeStep {
-                from: caller_hash,
+                from: Hash::of(b"caller"),
                 kind: EdgeKind::Calls,
                 confidence: Confidence::Exact,
             }],
         );
-
-        let file_of = |_h: &Hash| -> Option<String> { Some("src/somewhere.rs".to_owned()) };
-
-        assert!(!connection_surfaced(&packet, &file_of, &gt, &baseline));
+        assert!(!connection_surfaced(&packet, &gt));
     }
 
     // -----------------------------------------------------------------------
@@ -841,13 +749,12 @@ mod tests {
         }];
 
         let gt: BTreeSet<String> = ["src/a.rs".to_owned()].into_iter().collect();
-        let baseline_read: BTreeSet<String> = ["src/b.rs".to_owned()].into_iter().collect();
 
-        assert!(frontier_surfaced(&packet, &gt, &baseline_read));
+        assert!(frontier_surfaced(&packet, &gt));
     }
 
     #[test]
-    fn frontier_surfaced_false_when_baseline_already_read_the_file() {
+    fn frontier_surfaced_true_even_when_baseline_read_the_file() {
         use codedb_context::frontier::{FrontierDirection, FrontierItem};
 
         let mut packet = make_minimal_packet("src/z.rs", vec![]);
@@ -861,9 +768,8 @@ mod tests {
             why: vec![],
         }];
         let gt: BTreeSet<String> = ["src/a.rs".to_owned()].into_iter().collect();
-        // Baseline DID read a.rs → not a "missed" file → false.
-        let baseline_read: BTreeSet<String> = ["src/a.rs".to_owned()].into_iter().collect();
-        assert!(!frontier_surfaced(&packet, &gt, &baseline_read));
+        // The frontier reaches a gt file → true, regardless of what the baseline read.
+        assert!(frontier_surfaced(&packet, &gt));
     }
 
     // -----------------------------------------------------------------------

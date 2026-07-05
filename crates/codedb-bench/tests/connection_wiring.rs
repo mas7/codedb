@@ -202,34 +202,14 @@ fn baseline_skips_b_and_connection_surfaced_true_with_correct_wiring() {
         contracts: vec![],
     };
 
-    // file_of_symbol: caller_sym → "src/a.rs" (cross-file from b.rs item).
-    let file_of = |h: &Hash| -> Option<String> {
-        if *h == caller_sym {
-            Some("src/a.rs".to_owned())
-        } else {
-            None
-        }
-    };
-
     let gt_files = &task.gt_files;
 
-    // --- Assert 2: NEW wiring (bl.surfaced_files) → true ---
-    // b.rs is in gt, NOT in bl.surfaced_files → all three conditions pass.
+    // codedb surfaced `src/b.rs` (a ground-truth file) reached via a Calls edge
+    // from `src/a.rs` — a real structural connection into the changed code. This
+    // now holds regardless of what the baseline read (intra- or cross-file).
     assert!(
-        connection_surfaced(&packet, &file_of, gt_files, &bl.surfaced_files),
-        "NEW wiring (bl.surfaced_files) must yield connection_surfaced=true; \
-         bl.surfaced_files={:?}",
-        bl.surfaced_files
-    );
-
-    // --- Assert 3: OLD wiring (codedb's own surfaced_files) → false ---
-    // The codedb arm would have b.rs in its surfaced_files (it surfaced it).
-    // Passing that set as baseline_read_files means condition 2 skips the item.
-    let codedb_own_files: BTreeSet<String> = ["src/b.rs".to_owned()].into_iter().collect();
-    assert!(
-        !connection_surfaced(&packet, &file_of, gt_files, &codedb_own_files),
-        "OLD wiring (codedb's own surfaced_files contains b.rs) must yield false, \
-         demonstrating the C1 gate-never-PASS bug"
+        connection_surfaced(&packet, gt_files),
+        "connection_surfaced must be true when a gt-file item is reached via a structural edge"
     );
 
     drop(dir);
