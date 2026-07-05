@@ -25,6 +25,7 @@ pub mod context_memory;
 pub mod deposit;
 pub mod diff;
 pub mod edges;
+pub mod failure;
 pub mod freshness_bridge;
 pub mod gate;
 pub mod intent;
