@@ -1,6 +1,7 @@
 //! CodeDB command-line interface.
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 #![forbid(unsafe_code)]
+mod feedback;
 mod storyline_b;
 use anyhow::Context;
 use clap::{Parser, Subcommand, ValueEnum};
@@ -320,6 +321,9 @@ enum Cmd {
         #[arg(long)]
         out: Option<std::path::PathBuf>,
     },
+    /// Demonstrate the closed inner loop: an R1 task deposits a `FailureFact`
+    /// that warns a later task at the same site (deterministic, no model needed).
+    DemoFeedback,
 }
 
 /// Phase 07 gate sub-commands.
@@ -526,6 +530,9 @@ fn main() -> anyhow::Result<()> {
         Cmd::Init { store } => {
             ObjectStore::open(&store).with_context(|| format!("init {}", store.display()))?;
             println!("initialized codedb store at {}", store.display());
+        }
+        Cmd::DemoFeedback => {
+            feedback::run_demo()?;
         }
         Cmd::Status { store } => {
             let os = ObjectStore::open(&store)?;
