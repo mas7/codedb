@@ -20,7 +20,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::azure_editor::{parse_search_replace, AzureOpenAiEditor};
-use crate::edit_stage::EditOutcome;
+use crate::edit_stage::{failing_tests, passing_tests, EditOutcome};
 use crate::replay::BenchError;
 use crate::types::SurfacedItem;
 
@@ -321,6 +321,13 @@ pub fn run_agentic_edit(
     let mut touched: BTreeSet<String> = BTreeSet::new();
     let mut failed_states: HashSet<u64> = HashSet::new();
     let mut stall: u32 = 0;
+    // Reflection accumulator (P5 feedback): tests that ever failed, the tests
+    // passing on the final turn, and the number of tested rounds. A test in
+    // (last_passing ∩ ever_failed) is one the task broke and then recovered — the
+    // catching test of an R1 repeat-hazard.
+    let mut ever_failed: BTreeSet<String> = BTreeSet::new();
+    let mut last_passing: BTreeSet<String> = BTreeSet::new();
+    let mut test_rounds: u32 = 0;
 
     for turn in 0..max_turns.max(1) {
         let resp = editor.chat(&messages)?;
@@ -435,6 +442,7 @@ pub fn run_agentic_edit(
 
         // A genuinely new state — run the test suite.
         let (passed, timed_out, tail) = run_cargo_test(&wt, timeout);
+        test_rounds += 1;
         if timed_out {
             any_timed_out = true;
         }
@@ -448,8 +456,11 @@ pub fn run_agentic_edit(
         tr.push_str(&format!("[test] {verdict}\n{tail}\n"));
         if passed {
             passed_final = true;
+            last_passing = passing_tests(&tail);
             break;
         }
+        // Record which named tests failed this round (for R1 recovery detection).
+        ever_failed.extend(failing_tests(&tail));
         // New failing state: record it (to catch later oscillation) and keep going.
         // A new attempt is progress, so reset the stall counter.
         failed_states.insert(fp);
@@ -463,10 +474,17 @@ pub fn run_agentic_edit(
         ));
     }
 
+    // A recovered test is one that failed on some earlier round and passes on the
+    // final round — the task broke it and then fixed it (an R1 catching test).
+    let recovered_tests: BTreeSet<String> =
+        last_passing.intersection(&ever_failed).cloned().collect();
     let outcome = EditOutcome {
         applied: any_applied,
         passed: passed_final,
         timed_out: any_timed_out,
+        turns_used: test_rounds,
+        edited_files: touched,
+        recovered_tests,
     };
     tr.push_str(&format!(
         "\n## OUTCOME: applied={} passed={} timed_out={}\n",

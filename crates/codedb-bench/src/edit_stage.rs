@@ -93,6 +93,13 @@ pub fn render_prompt(task_text: &str, items: &[SurfacedItem]) -> String {
 // ---------------------------------------------------------------------------
 
 /// The result of applying a patch to a worktree and running the test suite.
+///
+/// The `turns_used` / `edited_files` / `recovered_tests` fields are the
+/// **reflection accumulator** for the inner-loop feedback path (P5): a task that
+/// recovered a test it had broken (an R1 repeat-hazard) exposes the hazard sites
+/// and the catching tests here, so the bin can distill + deposit a `FailureFact`.
+/// One-shot editors leave `turns_used = 1` and `recovered_tests` empty (no R1).
+#[derive(Debug, Clone, Default)]
 pub struct EditOutcome {
     /// `true` if `git apply` succeeded.
     pub applied: bool,
@@ -100,6 +107,40 @@ pub struct EditOutcome {
     pub passed: bool,
     /// `true` if the test suite was killed due to the timeout.
     pub timed_out: bool,
+    /// Turns the loop actually used (1 for a one-shot editor). `rework_turns` is
+    /// `turns_used - 1`.
+    pub turns_used: u32,
+    /// Repo-relative files the task edited (hazard sites for a failure lesson).
+    pub edited_files: std::collections::BTreeSet<String>,
+    /// Test names that flipped fail→pass across the loop (the catching tests).
+    pub recovered_tests: std::collections::BTreeSet<String>,
+}
+
+/// Test names reported `ok` in a `cargo test` output block.
+///
+/// Parses the stable `test <name> ... ok` lines cargo prints per test. Pure and
+/// deterministic; ignores summary/`FAILED`/`ignored` lines.
+#[must_use]
+pub fn passing_tests(output: &str) -> std::collections::BTreeSet<String> {
+    parse_test_lines(output, "ok")
+}
+
+/// Test names reported `FAILED` in a `cargo test` output block.
+#[must_use]
+pub fn failing_tests(output: &str) -> std::collections::BTreeSet<String> {
+    parse_test_lines(output, "FAILED")
+}
+
+fn parse_test_lines(output: &str, status: &str) -> std::collections::BTreeSet<String> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let rest = line.trim().strip_prefix("test ")?;
+            // Form: "test <name> ... <status>". Split off the " ... " suffix.
+            let (name, tail) = rest.split_once(" ... ")?;
+            (tail.trim() == status && !name.is_empty()).then(|| name.trim().to_owned())
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -214,6 +255,7 @@ pub fn apply_and_test(
             applied: false,
             passed: false,
             timed_out: false,
+            ..Default::default()
         });
     }
 
@@ -257,6 +299,8 @@ pub fn apply_and_test(
         applied: true,
         passed,
         timed_out,
+        turns_used: 1,
+        ..Default::default()
     })
 }
 
@@ -274,6 +318,27 @@ mod tests {
     // -----------------------------------------------------------------------
     // render_prompt tests
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn parse_passing_and_failing_test_names() {
+        let output = concat!(
+            "running 3 tests\n",
+            "test mod::a_ok ... ok\n",
+            "test mod::b_fails ... FAILED\n",
+            "test mod::c_ignored ... ignored\n",
+            "\nfailures:\n    mod::b_fails\n",
+            "test result: FAILED. 1 passed; 1 failed; 1 ignored;\n",
+        );
+        let pass = passing_tests(output);
+        assert!(pass.contains("mod::a_ok"));
+        assert!(!pass.contains("mod::b_fails"));
+        assert!(!pass.contains("mod::c_ignored"));
+        let fail = failing_tests(output);
+        assert!(fail.contains("mod::b_fails"));
+        assert!(!fail.contains("mod::a_ok"));
+        // Empty / non-test output yields empty sets.
+        assert!(passing_tests("Compiling foo v0.1.0\nFinished\n").is_empty());
+    }
 
     #[test]
     fn render_prompt_deterministic() {

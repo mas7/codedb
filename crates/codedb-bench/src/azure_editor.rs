@@ -564,6 +564,7 @@ pub fn apply_search_replace_and_test(
             applied: false,
             passed: false,
             timed_out: false,
+            ..Default::default()
         });
     }
 
@@ -601,6 +602,7 @@ pub fn apply_search_replace_and_test(
                     applied: false,
                     passed: false,
                     timed_out: false,
+                    ..Default::default()
                 });
             }
             Err(e) => return Err(BenchError::Io(e)),
@@ -611,6 +613,7 @@ pub fn apply_search_replace_and_test(
                 applied: false,
                 passed: false,
                 timed_out: false,
+                ..Default::default()
             });
         }
 
@@ -655,6 +658,9 @@ pub fn apply_search_replace_and_test(
         applied: true,
         passed,
         timed_out,
+        turns_used: 1,
+        edited_files: sr.iter().map(|b| b.path.clone()).collect(),
+        ..Default::default()
     })
 }
 
