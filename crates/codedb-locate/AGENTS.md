@@ -9,13 +9,22 @@ depend on — those layers compose on top of this core, never the other way arou
 
 ## Public API contract
 
-Empty now (scaffold only). As tasks land, this crate will expose:
+- `locate::locate_core(os, root, &LocateRequest) -> Result<LocatePacket, StoreError>` — the top-level
+  entry: build indexes → seed (incl. content-grep) → rank (structural, seed-only, no expansion) → pack.
+  This is the validated pipeline; its recall/token behavior is pinned by `tests/locate_gate.rs` and the
+  external 10-repo bench in `docs/superpowers/results/2026-07-06-locate-cross-architecture.md`.
+- `packet` — the layer-free vocabulary: `LocateRequest`, `LocatePacket`, `SeedTrace`, `SeedSource`,
+  `PackedItem`, `SliceMode`, `EdgeStep`, `ContextFlag`, `FlagKind`, and `Candidate` (the expand↔rank
+  interface type, so consumers that expand can feed `rank`).
+- `seed` — `seed` / `seed_with_content` (five passes: explicit, cursor, lexical, name sub-word, and
+  content-grep) + `extract_identifiers` (re-exported at crate root).
+- `rank` — `rank` (structural scoring + `sort_scored`), plus `Scored`, `GAMMA`, `edge_weight`,
+  `confidence_mult` for consumers that add their own candidates (e.g. graph expansion) before ranking.
+- `pack` — `pack` (`-> PackedCore`) + `est_tokens` (the single authoritative token counter, re-exported
+  workspace-wide via `codedb-context`).
 
-- `packet` — the core data types, including `LocatePacket`.
-- `seed` — derives the initial seed set from a request.
-- `rank` — scores and orders candidate items.
-- `pack` — packs ranked items into the token budget.
-- `locate` — top-level orchestrator that drives the seed → rank → pack pipeline.
+Advisory ranking, memory-fragment packing, graph expansion, frontier, and contracts are **NOT** here —
+they are layers owned by `codedb-context` / `codedb-memory` that compose on top of this core.
 
 ## Allowed dependencies
 
