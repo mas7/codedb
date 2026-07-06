@@ -14,7 +14,6 @@ use crate::frontier::{frontier, Frontier, FRONTIER_MAX_DEPTH, FRONTIER_MAX_ITEMS
 use crate::pack::{pack, PackedWithMemory};
 use crate::packet::{ContextFlag, ContextPacket, FlagKind, SeedTrace, TaskRequest};
 use crate::rank::rank;
-use crate::seed::seed_with_content;
 
 /// Maximum number of skipped-edge flags emitted before summarizing.
 const MAX_SKIP_FLAGS: usize = 32;
@@ -140,7 +139,14 @@ pub fn context_for_task(
                 .map(|t| (*fid, t.to_lowercase()))
         })
         .collect();
-    let seeds = seed_with_content(&ix, req, &blobs);
+    let locate_req = codedb_locate::packet::LocateRequest {
+        text: req.text.clone(),
+        cursor: req.cursor.clone(),
+        explicit_symbols: req.explicit_symbols.clone(),
+        token_budget: req.token_budget,
+        confidence_floor: req.confidence_floor,
+    };
+    let seeds = codedb_locate::seed::seed_with_content(&ix, &locate_req, &blobs);
 
     // ------------------------------------------------------------------
     // 3. Expand.
@@ -314,7 +320,19 @@ mod tests {
     use crate::expand::{expand, MAX_DEPTH, MAX_FRONTIER};
     use crate::packet::{SliceMode, TaskRequest};
     use crate::rank::rank;
-    use crate::seed::seed;
+    use codedb_locate::seed::seed;
+
+    /// Adapt a [`TaskRequest`] to the core [`codedb_locate::packet::LocateRequest`]
+    /// for the layer-free `seed` entry point.
+    fn to_locate(req: &TaskRequest) -> codedb_locate::packet::LocateRequest {
+        codedb_locate::packet::LocateRequest {
+            text: req.text.clone(),
+            cursor: req.cursor.clone(),
+            explicit_symbols: req.explicit_symbols.clone(),
+            token_budget: req.token_budget,
+            confidence_floor: req.confidence_floor,
+        }
+    }
 
     fn git(repo: &std::path::Path, args: &[&str]) {
         assert!(
@@ -573,8 +591,8 @@ mod tests {
         };
         let textual_req = base_req();
 
-        let exact_seeds = seed(&ix, &exact_req);
-        let textual_seeds = seed(&ix, &textual_req);
+        let exact_seeds = seed(&ix, &to_locate(&exact_req));
+        let textual_seeds = seed(&ix, &to_locate(&textual_req));
 
         let exact_exp = expand(
             &ix,
