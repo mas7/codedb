@@ -1,46 +1,27 @@
-//! Packing: selects items within the token budget and assembles the final [`ContextPacket`].
+//! Packing (memory-aware wrapper over the validated LOCATE core).
 //!
-//! The packer splits the caller-supplied `budget` into four reserves:
+//! Structural code-packing is a single source of truth: the four-reserve
+//! seeds/tests/signatures/free strategy lives entirely in
+//! [`codedb_locate::pack::pack`].  This module is a thin `codedb-context` layer
+//! that adds two things on top of that core:
 //!
-//! | Reserve    | Fraction | Purpose |
-//! |------------|----------|---------|
-//! | seeds      | 35 %     | Full bodies of seed symbols |
-//! | tests      | 15 %     | Test functions covering seeds |
-//! | signatures | 20 %     | Signatures of ranked neighbours |
-//! | free       | ~30 %    | Remaining budget for best-score fill |
-//!
-//! Full bodies are rationed to the seeds/tests reserves; the remaining budget is
-//! spent on `Signature`s (breadth), because recall needs a symbol's FILE present,
-//! not its whole body.  `used ≤ budget` is a HARD invariant: a seed that cannot
-//! fit even as a `Signature` is dropped and `truncated` is set.
-
-use std::collections::{HashMap, HashSet};
+//! - **Memory sub-budget.**  When `req.memory_budget = Some(m)`, `m` tokens are
+//!   carved out for [`MemoryFragment`]s and the code budget becomes
+//!   `req.token_budget.saturating_sub(m)`.  Fragments are greedily packed in
+//!   input order (a fragment is included iff it still fits within `m`).
+//! - **Reclaim.**  When `req.reclaim_mem = true`, the unused portion of the
+//!   memory sub-budget is donated back to the effective code budget before the
+//!   core packs.
 
 use codedb_query::index::Indexes;
-use codedb_resolve::{EdgeKind, Endpoint};
-use codedb_store::Hash;
 
-use crate::packet::{PackedItem, SeedTrace, SliceMode};
+use crate::advisory::MemoryFragment;
+use crate::packet::{PackedItem, SeedTrace};
 use crate::rank::Scored;
 
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
-
-/// Approximate bytes-per-token used for token estimation.
-pub const CHARS_PER_TOKEN: u32 = 4;
-
-// ---------------------------------------------------------------------------
-// Public helpers
-// ---------------------------------------------------------------------------
-
-/// Estimate the number of tokens in a span of `byte_len` bytes.
-///
-/// Uses ceiling division so that no span rounds down to zero tokens.
-#[must_use]
-pub fn est_tokens(byte_len: u32) -> u32 {
-    byte_len.div_ceil(CHARS_PER_TOKEN)
-}
+// Re-export the token estimator from the core so `codedb_context::pack::est_tokens`
+// keeps resolving for callers (e.g. the `codedb-bench` token counter).
+pub use codedb_locate::pack::est_tokens;
 
 // ---------------------------------------------------------------------------
 // Output type
@@ -58,7 +39,7 @@ pub struct PackedWithMemory {
     /// Number of `scored` candidates that received no emitted item.
     pub dropped: u32,
     /// Memory fragments packed into the memory sub-budget.
-    pub memory: Vec<crate::advisory::MemoryFragment>,
+    pub memory: Vec<MemoryFragment>,
     /// Total estimated tokens consumed by memory fragments.
     pub mem_used: u32,
 }
@@ -67,24 +48,17 @@ pub struct PackedWithMemory {
 // pack
 // ---------------------------------------------------------------------------
 
-/// Select and assemble [`PackedItem`]s within `budget` tokens.
+/// Select and assemble [`PackedItem`]s plus memory fragments within the budget.
 ///
-/// Items are drawn from `scored` (the output of [`crate::rank::rank`]) using
-/// the four-reserve strategy described in the module doc.  Seeds are always
-/// included at minimum `Signature` mode.
+/// Code items are packed by the validated core [`codedb_locate::pack::pack`];
+/// this wrapper carves out the memory sub-budget and, when `reclaim_mem` is set,
+/// donates any unused memory tokens back to the code budget.
 ///
 /// When `req.memory_budget = Some(m)`, `m` tokens are reserved for memory
 /// fragments and the code budget is `req.token_budget.saturating_sub(m)`.
 /// Memory fragments from `req.memory_fragments` are greedily packed into the
 /// reserved `m` tokens in input order.  When `req.reclaim_mem = true`, any
-/// unused portion of `m` is added back to the free-fill code budget.
-///
-/// # Invariant
-///
-/// `packed.used <= code_budget` holds EXCEPT for irreducible seed-signature
-/// minimums: when a seed cannot fit as `FullBody` it is always emitted as
-/// `Signature` at its TRUE token cost (never clamped), and `truncated` is set.
-/// Steps 2-4 never exceed the budget.
+/// unused portion of `m` is added back to the code budget the core receives.
 #[must_use]
 pub fn pack(
     ix: &Indexes,
@@ -92,360 +66,25 @@ pub fn pack(
     seeds: &[SeedTrace],
     req: &crate::packet::TaskRequest,
 ) -> PackedWithMemory {
-    // ------------------------------------------------------------------
-    // Code budget: subtract memory reservation.
-    // ------------------------------------------------------------------
-    let budget = match req.memory_budget {
-        None => req.token_budget,
-        Some(m) => req.token_budget.saturating_sub(m),
-    };
-
-    // ------------------------------------------------------------------
-    // Reserve budgets (integer fractions; free = remainder ≈ 30 %).
-    // ------------------------------------------------------------------
-    let seeds_budget: u32 = budget * 35 / 100;
-    let tests_budget: u32 = budget * 15 / 100;
-    let sigs_budget: u32 = budget * 20 / 100;
-    // free_budget = what's left after the three named reserves.
-    // We compute it dynamically from `budget - total_used` at Step 4.
-
-    // ------------------------------------------------------------------
-    // Pre-pack memory when reclaim_mem=true so unused_mem can extend
-    // the step-4 free-fill ceiling (unused MEMORY → CODE, not the reverse).
-    // ------------------------------------------------------------------
-    let (reclaim_pre_memory, reclaim_pre_mem_used): (
-        Option<Vec<crate::advisory::MemoryFragment>>,
-        u32,
-    ) = if req.reclaim_mem {
-        match req.memory_budget {
-            None => (None, 0),
-            Some(mem_budget) => {
-                let mut acc = 0u32;
-                let mut frags = Vec::new();
-                for frag in &req.memory_fragments {
-                    if acc + frag.est_tokens <= mem_budget {
-                        acc += frag.est_tokens;
-                        frags.push(frag.clone());
-                    }
-                }
-                (Some(frags), acc)
-            }
-        }
+    let mem_budget = req.memory_budget.unwrap_or(0);
+    let code_budget = req.token_budget.saturating_sub(mem_budget);
+    let (memory, mem_used) = pack_memory(&req.memory_fragments, mem_budget);
+    let eff_code_budget = if req.reclaim_mem {
+        code_budget.saturating_add(mem_budget.saturating_sub(mem_used))
     } else {
-        (None, 0)
+        code_budget
     };
-
-    // Free-fill ceiling: code_budget extended by any unused memory budget.
-    let free_fill_ceil: u32 = if req.reclaim_mem {
-        match req.memory_budget {
-            None => budget,
-            Some(mem_budget) => {
-                budget.saturating_add(mem_budget.saturating_sub(reclaim_pre_mem_used))
-            }
-        }
-    } else {
-        budget
-    };
-
-    // ------------------------------------------------------------------
-    // Index helpers.
-    // ------------------------------------------------------------------
-    // Map symbol hash → Scored for O(1) score/why lookup.
-    let scored_map: HashMap<Hash, &Scored> = scored.iter().map(|s| (s.symbol, s)).collect();
-
-    // Set of seed symbol hashes.
-    let seed_set: HashSet<Hash> = seeds.iter().map(|s| s.symbol).collect();
-
-    // Set of symbols already emitted (no duplicates).
-    let mut included: HashSet<Hash> = HashSet::new();
-    let mut items: Vec<PackedItem> = Vec::new();
-
-    // Running totals per reserve and overall.
-    let mut seeds_used: u32 = 0;
-    let mut tests_used: u32 = 0;
-    let mut sigs_used: u32 = 0;
-    let mut total_used: u32 = 0;
-
-    let mut seed_downgraded = false;
-
-    // ------------------------------------------------------------------
-    // Step 1 — Seeds.
-    // ------------------------------------------------------------------
-    for seed in seeds {
-        let sym_id = seed.symbol;
-
-        // Retrieve the symbol fact.
-        let sym = match ix.symbols.get(&sym_id) {
-            Some(s) => s,
-            None => continue,
-        };
-
-        // Locate the def-range entry for this symbol.
-        let entry = ix
-            .ranges_by_file
-            .get(&sym.file)
-            .and_then(|entries| entries.iter().find(|e| e.symbol == sym_id));
-
-        let (def_start, def_end) = entry.map_or((0u32, 0u32), |e| (e.start, e.end));
-        let span_bytes = def_end.saturating_sub(def_start);
-        let est_full = est_tokens(span_bytes);
-        let est_sig = est_tokens(sym.signature.len() as u32);
-
-        // File path.
-        let file_path = ix
-            .files
-            .get(&sym.file)
-            .map(|f| f.path.clone())
-            .unwrap_or_default();
-
-        // Score and why from the ranked output (seeds are depth-0 candidates).
-        let (score, why) = scored_map
-            .get(&sym_id)
-            .map(|s| (s.score, s.why.clone()))
-            .unwrap_or((seed.strength, vec![]));
-
-        // Decide mode and cost under a HARD budget: full body if it fits the
-        // seeds reserve; else a Signature if it fits the budget; else drop the
-        // seed (respecting the budget exactly as the baselines do). With many
-        // grep-derived seeds this prevents the old unconditional-signature overrun.
-        let (mode, cost, item_text) =
-            if seeds_used + est_full <= seeds_budget && total_used + est_full <= budget {
-                (SliceMode::FullBody, est_full, None)
-            } else if total_used + est_sig <= budget {
-                seed_downgraded = true;
-                (SliceMode::Signature, est_sig, Some(sym.signature.clone()))
-            } else {
-                // Even the signature does not fit — drop to respect the budget.
-                seed_downgraded = true;
-                continue;
-            };
-
-        seeds_used += cost;
-        total_used += cost;
-
-        included.insert(sym_id);
-        items.push(PackedItem {
-            symbol: sym_id,
-            name_path: sym.name_path.clone(),
-            file: file_path,
-            byte_range: (def_start, def_end),
-            mode,
-            score,
-            why,
-            est_tokens: cost,
-            text: item_text,
-        });
-    }
-
-    // ------------------------------------------------------------------
-    // Step 2 — Covering tests.
-    // ------------------------------------------------------------------
-    for scored_item in scored {
-        let sym_id = scored_item.symbol;
-        if included.contains(&sym_id) {
-            continue;
-        }
-        if !is_test_covering_seed(ix, sym_id, &seed_set) {
-            continue;
-        }
-
-        let sym = match ix.symbols.get(&sym_id) {
-            Some(s) => s,
-            None => continue,
-        };
-
-        let entry = ix
-            .ranges_by_file
-            .get(&sym.file)
-            .and_then(|entries| entries.iter().find(|e| e.symbol == sym_id));
-        let (def_start, def_end) = entry.map_or((0u32, 0u32), |e| (e.start, e.end));
-        let span_bytes = def_end.saturating_sub(def_start);
-        let est_full = est_tokens(span_bytes);
-        let est_sig = est_tokens(sym.signature.len() as u32);
-
-        let file_path = ix
-            .files
-            .get(&sym.file)
-            .map(|f| f.path.clone())
-            .unwrap_or_default();
-
-        let (mode, cost, item_text) =
-            if tests_used + est_full <= tests_budget && total_used + est_full <= budget {
-                (SliceMode::FullBody, est_full, None)
-            } else if tests_used + est_sig <= tests_budget && total_used + est_sig <= budget {
-                (SliceMode::Signature, est_sig, Some(sym.signature.clone()))
-            } else {
-                continue; // cannot fit in tests reserve
-            };
-
-        tests_used += cost;
-        total_used += cost;
-        debug_assert!(total_used <= budget, "HARD INVARIANT violated after test");
-
-        included.insert(sym_id);
-        items.push(PackedItem {
-            symbol: sym_id,
-            name_path: sym.name_path.clone(),
-            file: file_path,
-            byte_range: (def_start, def_end),
-            mode,
-            score: scored_item.score,
-            why: scored_item.why.clone(),
-            est_tokens: cost,
-            text: item_text,
-        });
-    }
-
-    // ------------------------------------------------------------------
-    // Step 3 — Signatures (remaining neighbours).
-    // ------------------------------------------------------------------
-    for scored_item in scored {
-        let sym_id = scored_item.symbol;
-        if included.contains(&sym_id) {
-            continue;
-        }
-        if is_test_covering_seed(ix, sym_id, &seed_set) {
-            continue; // already handled in Step 2
-        }
-
-        let sym = match ix.symbols.get(&sym_id) {
-            Some(s) => s,
-            None => continue,
-        };
-
-        let entry = ix
-            .ranges_by_file
-            .get(&sym.file)
-            .and_then(|entries| entries.iter().find(|e| e.symbol == sym_id));
-        let (def_start, def_end) = entry.map_or((0u32, 0u32), |e| (e.start, e.end));
-        let est_sig = est_tokens(sym.signature.len() as u32);
-
-        if sigs_used + est_sig > sigs_budget || total_used + est_sig > budget {
-            continue;
-        }
-
-        let file_path = ix
-            .files
-            .get(&sym.file)
-            .map(|f| f.path.clone())
-            .unwrap_or_default();
-
-        sigs_used += est_sig;
-        total_used += est_sig;
-        debug_assert!(total_used <= budget, "HARD INVARIANT violated after sig");
-
-        included.insert(sym_id);
-        items.push(PackedItem {
-            symbol: sym_id,
-            name_path: sym.name_path.clone(),
-            file: file_path,
-            byte_range: (def_start, def_end),
-            mode: SliceMode::Signature,
-            score: scored_item.score,
-            why: scored_item.why.clone(),
-            est_tokens: est_sig,
-            text: Some(sym.signature.clone()),
-        });
-    }
-
-    // ------------------------------------------------------------------
-    // Step 4 — Free fill (remaining budget + unused reserve spill).
-    // ------------------------------------------------------------------
-    for scored_item in scored {
-        let sym_id = scored_item.symbol;
-        if included.contains(&sym_id) {
-            continue;
-        }
-
-        let sym = match ix.symbols.get(&sym_id) {
-            Some(s) => s,
-            None => continue,
-        };
-
-        let entry = ix
-            .ranges_by_file
-            .get(&sym.file)
-            .and_then(|entries| entries.iter().find(|e| e.symbol == sym_id));
-        let (def_start, def_end) = entry.map_or((0u32, 0u32), |e| (e.start, e.end));
-        let span_bytes = def_end.saturating_sub(def_start);
-        let est_full = est_tokens(span_bytes);
-        let est_sig = est_tokens(sym.signature.len() as u32);
-
-        let file_path = ix
-            .files
-            .get(&sym.file)
-            .map(|f| f.path.clone())
-            .unwrap_or_default();
-
-        // Breadth over depth: free-fill emits SIGNATURES so the remaining budget
-        // surfaces as many distinct neighbour FILES as possible (recall needs the
-        // file present, not its full body) instead of a few more full bodies.
-        let _ = est_full;
-        let (mode, cost, item_text) = if total_used + est_sig <= free_fill_ceil {
-            (SliceMode::Signature, est_sig, Some(sym.signature.clone()))
-        } else {
-            continue;
-        };
-
-        total_used += cost;
-        debug_assert!(
-            total_used <= free_fill_ceil,
-            "HARD INVARIANT violated in free fill"
-        );
-
-        included.insert(sym_id);
-        items.push(PackedItem {
-            symbol: sym_id,
-            name_path: sym.name_path.clone(),
-            file: file_path,
-            byte_range: (def_start, def_end),
-            mode,
-            score: scored_item.score,
-            why: scored_item.why.clone(),
-            est_tokens: cost,
-            text: item_text,
-        });
-    }
-
-    // ------------------------------------------------------------------
-    // Finalize code packing.
-    // ------------------------------------------------------------------
-    // dropped = scored candidates that never got an item.
-    let dropped = scored
-        .iter()
-        .filter(|s| !included.contains(&s.symbol))
-        .count() as u32;
-
-    let truncated = dropped > 0 || seed_downgraded || total_used > budget;
-
-    // ------------------------------------------------------------------
-    // Memory fragment packing.
-    // ------------------------------------------------------------------
-    let (memory, mem_used) = match req.memory_budget {
-        None => (vec![], 0u32),
-        Some(mem_budget) => {
-            if req.reclaim_mem {
-                // Pre-packed above; unused portion was already donated to free-fill.
-                (reclaim_pre_memory.unwrap_or_default(), reclaim_pre_mem_used)
-            } else {
-                let mut mem_used_acc: u32 = 0;
-                let mut frags: Vec<crate::advisory::MemoryFragment> = Vec::new();
-                for frag in &req.memory_fragments {
-                    if mem_used_acc + frag.est_tokens <= mem_budget {
-                        mem_used_acc += frag.est_tokens;
-                        frags.push(frag.clone());
-                    }
-                }
-                (frags, mem_used_acc)
-            }
-        }
-    };
-
+    let core = codedb_locate::pack::pack(
+        ix,
+        scored,
+        seeds,
+        &to_locate_with_budget(req, eff_code_budget),
+    );
     PackedWithMemory {
-        items,
-        used: total_used,
-        truncated,
-        dropped,
+        items: core.items,
+        used: core.used,
+        truncated: core.truncated,
+        dropped: core.dropped,
         memory,
         mem_used,
     }
@@ -455,15 +94,36 @@ pub fn pack(
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-/// Returns `true` if `sym_id` has any outbound `TestsCovers` edge pointing to
-/// a member of `seed_set`.
-fn is_test_covering_seed(ix: &Indexes, sym_id: Hash, seed_set: &HashSet<Hash>) -> bool {
-    ix.edges_out.get(&sym_id).is_some_and(|edges| {
-        edges.iter().any(|e| {
-            e.kind == EdgeKind::TestsCovers
-                && matches!(e.other, Endpoint::Symbol(h) if seed_set.contains(&h))
-        })
-    })
+/// Copy the five layer-free core fields out of a [`TaskRequest`] into a
+/// [`codedb_locate::packet::LocateRequest`], overriding `token_budget` with the
+/// effective code budget the core should pack against.
+fn to_locate_with_budget(
+    req: &crate::packet::TaskRequest,
+    budget: u32,
+) -> codedb_locate::packet::LocateRequest {
+    codedb_locate::packet::LocateRequest {
+        text: req.text.clone(),
+        cursor: req.cursor.clone(),
+        explicit_symbols: req.explicit_symbols.clone(),
+        token_budget: budget,
+        confidence_floor: req.confidence_floor,
+    }
+}
+
+/// Greedily pack [`MemoryFragment`]s into `mem_budget` tokens, in input order.
+///
+/// A fragment is included iff the running total plus its `est_tokens` still fits
+/// within `mem_budget`.  Returns the packed fragments and the tokens they used.
+fn pack_memory(frags: &[MemoryFragment], mem_budget: u32) -> (Vec<MemoryFragment>, u32) {
+    let mut acc: u32 = 0;
+    let mut packed: Vec<MemoryFragment> = Vec::new();
+    for frag in frags {
+        if acc + frag.est_tokens <= mem_budget {
+            acc += frag.est_tokens;
+            packed.push(frag.clone());
+        }
+    }
+    (packed, acc)
 }
 
 // ---------------------------------------------------------------------------
@@ -476,11 +136,11 @@ mod tests {
     use codedb_extract::extract_commit;
     use codedb_query::index::Indexes;
     use codedb_resolve::{resolve_snapshot, Confidence, ResolveOpts};
-    use codedb_store::{read_current, ObjectStore};
+    use codedb_store::{read_current, Hash, ObjectStore};
     use std::process::Command;
 
     use crate::expand::{expand, MAX_DEPTH, MAX_FRONTIER};
-    use crate::packet::{SeedSource, SeedTrace, TaskRequest};
+    use crate::packet::{SeedSource, SeedTrace, SliceMode, TaskRequest};
     use crate::rank::rank;
 
     fn git(repo: &std::path::Path, args: &[&str]) {
@@ -949,13 +609,77 @@ mod tests {
         assert!(p_with.mem_used > 0);
     }
 
+    /// Memory-layer smoke test: fitting fragments under `memory_budget=Some(m)`
+    /// are packed and never exceed the reserved sub-budget.
+    #[test]
+    fn memory_fragments_fit_within_budget() {
+        use crate::advisory::{FragKind, FreshnessTag, MemoryFragment};
+        let (_tmp, os, root) = build_two_file_fixture();
+        let ix = Indexes::build(&os, root).expect("build indexes");
+        let seed = match make_seed_for(&ix, "target") {
+            Some(s) => s,
+            None => {
+                eprintln!("SKIP");
+                return;
+            }
+        };
+        let mem_budget = 50u32;
+        let req = TaskRequest {
+            text: String::new(),
+            cursor: None,
+            explicit_symbols: vec![],
+            token_budget: 2000,
+            confidence_floor: Confidence::Textual,
+            memory_budget: Some(mem_budget),
+            advisory_candidates: vec![],
+            memory_fragments: vec![
+                MemoryFragment {
+                    text: "INTENT: keep parse allocation-free".into(),
+                    source_change: "cafe".into(),
+                    freshness: FreshnessTag::Applies,
+                    kind: FragKind::Intent,
+                    confidence: Confidence::Exact,
+                    est_tokens: 12,
+                    tier: None,
+                },
+                MemoryFragment {
+                    text: "COUPLING: a.rs::caller depends on b.rs::target".into(),
+                    source_change: "beef".into(),
+                    freshness: FreshnessTag::Applies,
+                    kind: FragKind::Coupling,
+                    confidence: Confidence::Exact,
+                    est_tokens: 18,
+                    tier: None,
+                },
+            ],
+            reclaim_mem: false,
+            want_frontier: false,
+            beliefs: vec![],
+            proposed_change: None,
+        };
+        let packed = pack(&ix, &[], std::slice::from_ref(&seed), &req);
+        assert!(
+            !packed.memory.is_empty(),
+            "fitting fragments must be packed into memory"
+        );
+        assert!(
+            packed.mem_used <= mem_budget,
+            "mem_used ({}) must not exceed memory_budget ({})",
+            packed.mem_used,
+            mem_budget
+        );
+        // The greedy loop packs in input order; both fit (12 + 18 = 30 <= 50).
+        assert_eq!(packed.memory.len(), 2, "both fitting fragments packed");
+        assert_eq!(packed.mem_used, 30, "mem_used equals the sum of est_tokens");
+    }
+
     #[test]
     fn reclaim_mem_no_frags_code_budget_extends_to_full_token_budget() {
         // token_budget=20, memory_budget=15 → code_budget=5.
-        // reclaim_mem=true + no frags → unused_mem=15, free_fill_ceil=20.
-        // reclaim_mem=false → free_fill_ceil=5.
-        // The second symbol (target, reachable via Calls from caller) must fit in
-        // step 4 under free_fill_ceil=20 but NOT under free_fill_ceil=5.
+        // reclaim_mem=true + no frags → unused_mem=15, eff_code_budget=20.
+        // reclaim_mem=false → eff_code_budget=5.
+        // The second symbol (target, reachable via Calls from caller) must fit
+        // under eff_code_budget=20 but NOT under eff_code_budget=5.
         let (_tmp, os, root) = build_two_file_fixture();
         let ix = Indexes::build(&os, root).expect("build indexes");
         let seed = match make_seed_for(&ix, "caller") {
@@ -1004,7 +728,7 @@ mod tests {
         assert!(
             p_reclaim.items.len() > p_no_reclaim.items.len(),
             "reclaim_mem=true+no_frags must produce more code items than reclaim_mem=false \
-             (unused mem spills into code free-fill); \
+             (unused mem spills into code budget); \
              reclaim={} no_reclaim={}",
             p_reclaim.items.len(),
             p_no_reclaim.items.len()
