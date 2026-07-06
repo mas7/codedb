@@ -3,3 +3,5 @@
 //! are layers that live in other crates and compose on top of this core.
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
+pub mod packet;
