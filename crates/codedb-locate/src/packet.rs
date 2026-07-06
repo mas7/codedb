@@ -23,7 +23,7 @@ pub enum SliceMode {
 /// How a seed was discovered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SeedSource {
-    /// Named by the caller in [`TaskRequest::explicit_symbols`].
+    /// Named by the caller in [`LocateRequest::explicit_symbols`].
     Explicit,
     /// Inferred from the editor cursor position.
     Cursor,
@@ -108,7 +108,7 @@ pub enum FlagKind {
     FrontierTruncated,
 }
 
-/// One diagnostic flag attached to a [`ContextPacket`].
+/// One diagnostic flag attached to a [`LocatePacket`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ContextFlag {
     /// The kind of flag.
