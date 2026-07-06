@@ -145,7 +145,14 @@ pub fn context_for_task(
     // ------------------------------------------------------------------
     // 3. Expand.
     // ------------------------------------------------------------------
-    let exp = expand(&ix, &seeds, MAX_DEPTH, MAX_FRONTIER, req.confidence_floor);
+    // Expansion depth is `MAX_DEPTH` by default; `CODEDB_MAX_DEPTH` overrides it
+    // (stress-test / ablation lever — depth 0 = seed-only, isolating how much
+    // recall the structural expansion adds over content-grep seeding alone).
+    let max_depth = std::env::var("CODEDB_MAX_DEPTH")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(MAX_DEPTH);
+    let exp = expand(&ix, &seeds, max_depth, MAX_FRONTIER, req.confidence_floor);
 
     // ------------------------------------------------------------------
     // 4. Rank.

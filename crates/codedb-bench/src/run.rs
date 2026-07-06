@@ -19,12 +19,46 @@ use std::time::Duration;
 use crate::baseline::{baseline, baseline_fn};
 use crate::codedb_arm::codedb_arm;
 use crate::edit_stage::{apply_and_test, render_prompt, EditorModel};
-use crate::ground_truth::ground_truth;
+use crate::ground_truth::{ground_truth, GroundTruth};
 use crate::metrics::{connection_surfaced, frontier_surfaced, ordered_files, recall_at_k};
 use crate::replay::{build_task, selected_commits, BenchError};
 use crate::report::{aggregate, write_json, PerTaskRecord, Report};
-use crate::snapshot::build_parent_snapshot;
-use crate::types::{SizeBucket, SurfacedItem};
+use crate::snapshot::{build_parent_snapshot, ParentSnapshot};
+use crate::types::{ReplayTask, SizeBucket, SurfacedItem};
+
+/// Degrade a task's text for the leakage stress test (`CODEDB_DEGRADE_TASK`):
+/// remove every task token that also appears in a ground-truth file's content,
+/// so the residual query cannot ride commit-message→file keyword overlap. The
+/// ground truth (what recall is scored against) is unchanged; only the *query*
+/// is degraded, uniformly for every arm.
+fn degrade_task_text(task: &ReplayTask, gt: &GroundTruth, snap: &ParentSnapshot) -> ReplayTask {
+    fn toks(s: &str) -> impl Iterator<Item = String> + '_ {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|t| t.len() >= 3)
+            .map(str::to_lowercase)
+    }
+    let mut gt_tokens: BTreeSet<String> = BTreeSet::new();
+    for path in &gt.files {
+        let Some(fid) = snap.ix.path_to_file.get(path) else {
+            continue;
+        };
+        let Some(f) = snap.ix.files.get(fid) else {
+            continue;
+        };
+        if let Ok(bytes) = snap.os.get(f.blob) {
+            if let Ok(text) = String::from_utf8(bytes) {
+                gt_tokens.extend(toks(&text));
+            }
+        }
+    }
+    let kept: Vec<String> = toks(&task.task_text)
+        .filter(|t| !gt_tokens.contains(t))
+        .collect();
+    ReplayTask {
+        task_text: kept.join(" "),
+        ..task.clone()
+    }
+}
 
 // ---------------------------------------------------------------------------
 // RunConfig
@@ -143,6 +177,17 @@ pub fn run_benchmark(
 
         // Derive ground truth (fills gt.files and gt.symbols).
         let gt = ground_truth(&cfg.repo, task, &snap)?;
+
+        // Leakage stress test (`CODEDB_DEGRADE_TASK`): strip task tokens that
+        // appear in the ground-truth file content, so no arm can ride the
+        // commit-message→file keyword overlap. Ground truth is unchanged.
+        let degraded_task;
+        let task: &ReplayTask = if std::env::var_os("CODEDB_DEGRADE_TASK").is_some() {
+            degraded_task = degrade_task_text(task, &gt, &snap);
+            &degraded_task
+        } else {
+            task
+        };
 
         // ----------------------------------------------------------------
         // Codedb arm
