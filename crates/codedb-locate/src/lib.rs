@@ -5,3 +5,6 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 pub mod packet;
+pub mod seed;
+
+pub use seed::extract_identifiers;
