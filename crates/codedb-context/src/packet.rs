@@ -1,9 +1,15 @@
 //! Core packet types: the data model that flows through seed → expand → rank → pack.
 
-use codedb_resolve::{Confidence, EdgeKind};
-use codedb_store::Hash;
+use codedb_resolve::Confidence;
 use codedb_view::header::ResultViewHeader;
 use serde::{Deserialize, Serialize};
+
+// The core, layer-free packet vocabulary is owned by `codedb-locate`. Re-export
+// it here so every `crate::packet::X` / `codedb_context::packet::X` import keeps
+// resolving unchanged after de-duplication.
+pub use codedb_locate::packet::{
+    ContextFlag, EdgeStep, FlagKind, PackedItem, SeedSource, SeedTrace, SliceMode,
+};
 
 /// An incoming request from the editor / caller describing the task and constraints.
 ///
@@ -43,116 +49,6 @@ pub struct TaskRequest {
     /// Optional proposed change; when `Some`, the pipeline computes and serves the
     /// preserved/renegotiated contract frontier for its edit sites.
     pub proposed_change: Option<crate::contracts::ProposedChange>,
-}
-
-/// How much of a symbol's source body to include in a [`PackedItem`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SliceMode {
-    /// Include the entire function / impl body.
-    FullBody,
-    /// Include only the signature (no body).
-    Signature,
-    /// Include a contiguous byte-range slice of the body.
-    Slice,
-}
-
-/// How a seed was discovered.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SeedSource {
-    /// Named by the caller in [`TaskRequest::explicit_symbols`].
-    Explicit,
-    /// Inferred from the editor cursor position.
-    Cursor,
-    /// Discovered by a lexical / text-search heuristic.
-    Lexical,
-    /// Discovered by matching a task *content token* against a *sub-word* of a
-    /// (multi-word) symbol name — a widening beyond the whole-name Lexical match,
-    /// to close symbol-name starvation (e.g. "backtrace" → `backtrace_capture`).
-    Content,
-}
-
-/// Traces one symbol back to its seed origin, with a strength score.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SeedTrace {
-    /// Content-addressed identity of the symbol.
-    pub symbol: Hash,
-    /// Fully-qualified name path (e.g. `"crate::module::Foo"`).
-    pub name_path: String,
-    /// How this seed was discovered.
-    pub source: SeedSource,
-    /// Seed strength in `[0.0, 1.0]`; higher means more influential during expansion.
-    pub strength: f32,
-}
-
-/// One hop in the edge-graph path from a seed to a packed item.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct EdgeStep {
-    /// The symbol at the start of this edge.
-    pub from: Hash,
-    /// The relationship kind.
-    pub kind: EdgeKind,
-    /// The confidence of this edge.
-    pub confidence: Confidence,
-}
-
-/// A single symbol selected for inclusion in the context packet.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PackedItem {
-    /// Content-addressed identity of the symbol.
-    pub symbol: Hash,
-    /// Fully-qualified name path.
-    pub name_path: String,
-    /// File path relative to the workspace root.
-    pub file: String,
-    /// Byte range `(start, end)` of the full definition span within `file`.
-    ///
-    /// Always refers to the full def span regardless of `mode`, so callers can
-    /// locate the symbol.  For `FullBody` items this is also the authoritative
-    /// content range.  For `Signature` items use `text` instead.
-    pub byte_range: (u32, u32),
-    /// How much source to include.
-    pub mode: SliceMode,
-    /// Final ranking score (higher = more relevant).
-    pub score: f32,
-    /// Graph path from the nearest seed that justified including this item.
-    pub why: Vec<EdgeStep>,
-    /// Estimated token cost for the included slice.
-    ///
-    /// Equals `est_tokens(text.len())` for `Signature` items and
-    /// `est_tokens(byte_range.1 - byte_range.0)` for `FullBody` items.
-    pub est_tokens: u32,
-    /// The exact content spent for `Signature` items.
-    ///
-    /// `None` for `FullBody` items, where `byte_range` over the snapshot file
-    /// is authoritative.  For `Signature` items this contains the signature
-    /// string whose byte length drives `est_tokens`.
-    pub text: Option<String>,
-}
-
-/// A diagnostic flag attached to the packet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum FlagKind {
-    /// A macro-generated region could not be expanded structurally.
-    MacroOpaque,
-    /// An edge with confidence below the floor was traversed anyway (budget pressure).
-    LowConfidenceEdge,
-    /// A symbol name resolved to more than one candidate; the strongest was chosen.
-    AmbiguousResolution,
-    /// The token budget was exhausted; some items were dropped.
-    BudgetTruncated,
-    /// The blast-radius frontier hit its global item cap; some symbols suppressed.
-    FrontierTruncated,
-}
-
-/// One diagnostic flag attached to a [`ContextPacket`].
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ContextFlag {
-    /// The kind of flag.
-    pub kind: FlagKind,
-    /// Human-readable detail message.
-    pub detail: String,
-    /// Optional symbol this flag is about.
-    pub related: Option<Hash>,
 }
 
 /// The fully assembled context packet returned to the caller.
@@ -239,6 +135,7 @@ pub fn is_zero(v: &u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use codedb_resolve::EdgeKind;
     use codedb_store::Hash;
 
     fn minimal_packet() -> ContextPacket {

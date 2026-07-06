@@ -257,6 +257,7 @@ name = "codedb-context"
 version = "0.1.0"
 dependencies = [
  "codedb-extract",
+ "codedb-locate",
  "codedb-query",
  "codedb-resolve",
  "codedb-store",

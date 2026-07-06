@@ -9,6 +9,7 @@ codedb-store = { path = "../codedb-store" }
 codedb-extract = { path = "../codedb-extract" }
 codedb-resolve = { path = "../codedb-resolve" }
 codedb-query = { path = "../codedb-query" }
+codedb-locate = { path = "../codedb-locate" }
 codedb-view = { path = "../codedb-view" }
 serde.workspace = true
 serde_json.workspace = true

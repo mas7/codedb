@@ -28,17 +28,10 @@ pub const MAX_FRONTIER: usize = 400;
 // ---------------------------------------------------------------------------
 
 /// A symbol reached during BFS expansion, with its best path weight and path.
-#[derive(Clone, Debug)]
-pub struct Candidate {
-    /// Content-addressed identity of the symbol.
-    pub symbol: Hash,
-    /// BFS depth (0 = seed).
-    pub depth: u32,
-    /// Edge-step path from the nearest seed that produced the best `path_weight`.
-    pub why: Vec<EdgeStep>,
-    /// Best path weight seen so far (seed strength × product of edge/confidence/gamma weights).
-    pub path_weight: f32,
-}
+///
+/// Owned by `codedb-locate` (the expand↔rank interface); re-exported here so
+/// `crate::expand::Candidate` keeps resolving after de-duplication.
+pub use codedb_locate::packet::Candidate;
 
 /// Why an edge was not traversed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
