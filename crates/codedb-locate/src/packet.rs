@@ -59,6 +59,19 @@ pub struct EdgeStep {
     pub confidence: Confidence,
 }
 
+/// A candidate symbol reached during graph expansion (the expand↔rank interface).
+#[derive(Clone, Debug)]
+pub struct Candidate {
+    /// Content-addressed identity of the candidate symbol.
+    pub symbol: Hash,
+    /// Hops from the nearest seed (0 = a seed itself).
+    pub depth: u32,
+    /// The edge path from the nearest seed.
+    pub why: Vec<EdgeStep>,
+    /// Accumulated path weight (drives the base score).
+    pub path_weight: f32,
+}
+
 /// A single symbol selected for inclusion in the context packet.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PackedItem {
