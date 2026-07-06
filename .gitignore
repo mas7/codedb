@@ -2,3 +2,10 @@
 **/*.rs.bk
 .DS_Store
 proptest-regressions/
+
+# benchmark / stress-test working-tree outputs (ephemeral, never committed)
+/bench-*/
+/sT-*/
+/st-*/
+*.log
+.azure.env
