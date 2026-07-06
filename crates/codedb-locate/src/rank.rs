@@ -135,7 +135,15 @@ pub fn rank(
         })
         .collect();
 
-    // Sort: score desc, last-edge-confidence desc, name_path asc, hash asc.
+    // Sort into the canonical deterministic order.
+    sort_scored(ix, &mut scored);
+
+    scored
+}
+
+/// Sort a scored list into the canonical deterministic order:
+/// score desc → last-`why`-edge confidence desc → `name_path` asc → symbol hash asc.
+pub fn sort_scored(ix: &Indexes, scored: &mut [Scored]) {
     scored.sort_by(|a, b| {
         b.score
             .partial_cmp(&a.score)
@@ -160,8 +168,6 @@ pub fn rank(
             })
             .then_with(|| a.symbol.cmp(&b.symbol))
     });
-
-    scored
 }
 
 // ---------------------------------------------------------------------------
