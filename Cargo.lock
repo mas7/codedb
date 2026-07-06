@@ -316,6 +316,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "codedb-locate"
+version = "0.1.0"
+dependencies = [
+ "codedb-extract",
+ "codedb-query",
+ "codedb-resolve",
+ "codedb-store",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "codedb-memory"
 version = "0.1.0"
 dependencies = [

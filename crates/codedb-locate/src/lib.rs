@@ -1,0 +1,5 @@
+//! CodeDB `locate_core`: the validated LOCATE retrieval core — seed → rank → pack,
+//! producing a `LocatePacket`. Structural graph expansion, freshness, and memory
+//! are layers that live in other crates and compose on top of this core.
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
