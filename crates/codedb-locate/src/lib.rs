@@ -4,8 +4,10 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+pub mod pack;
 pub mod packet;
 pub mod rank;
 pub mod seed;
 
+pub use pack::est_tokens;
 pub use seed::extract_identifiers;
