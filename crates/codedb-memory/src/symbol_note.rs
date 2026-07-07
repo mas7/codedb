@@ -304,6 +304,10 @@ pub fn deposit_symbol_notes_for_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::belief::{BeliefKind, BeliefStatus, Tier};
+    use crate::belief_context::anchor_content_hash;
+    use codedb_query::index::Indexes;
+    use codedb_store::{Hash, ObjectStore};
 
     #[test]
     fn panics_detects_unwrap_expect_panic_and_asserts_but_not_unwrap_or() {
@@ -429,5 +433,171 @@ mod tests {
         assert!(!FacetKind::IoSideEffect.is_authority() && !FacetKind::InteriorMut.is_authority());
         // A wholly clean fn yields nothing.
         assert!(detect_facets("pub fn add(a: u32, b: u32) -> u32 { a + b }", &[]).is_empty());
+    }
+
+    // ── Task 2 + 3 fixture ────────────────────────────────────────────────────
+
+    fn fixture(
+        results_rs: &str,
+    ) -> (
+        tempfile::TempDir,
+        ObjectStore,
+        Hash,
+        Indexes,
+        std::path::PathBuf,
+    ) {
+        use codedb_extract::extract_commit;
+        use codedb_resolve::{resolve_snapshot, ResolveOpts};
+        use codedb_store::read_current;
+        let tmp = tempfile::tempdir().expect("tmp");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).expect("mkdir");
+        std::fs::write(repo.join("src/lib.rs"), b"pub mod results;\n").expect("w");
+        std::fs::write(repo.join("src/results.rs"), results_rs.as_bytes()).expect("w");
+        let git = |a: &[&str]| {
+            assert!(std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(a)
+                .status()
+                .expect("git")
+                .success());
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "t@e.com"]);
+        git(&["config", "user.name", "T"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "v"]);
+        let store = tmp.path().join("store");
+        extract_commit(&repo, "HEAD", &store).expect("extract");
+        resolve_snapshot(
+            &store,
+            ResolveOpts {
+                strict: false,
+                test_depth: 2,
+            },
+        )
+        .expect("resolve");
+        let os = ObjectStore::open(&store).expect("open");
+        let root = read_current(&store).expect("root");
+        let ix = Indexes::build(&os, root).expect("ix");
+        (tmp, os, root, ix, store)
+    }
+
+    // ── Task 2: symbol_body_text + deposit_symbol_note ────────────────────────
+
+    #[test]
+    fn body_text_returns_the_symbols_definition_span() {
+        let (_t, os, _r, ix, _s) = fixture("pub fn parse(s: &str) -> u32 { s.parse().unwrap() }\n");
+        let parse = *ix
+            .by_name
+            .get("parse")
+            .and_then(|v| v.first())
+            .expect("parse");
+        let text = symbol_body_text(&os, &ix, parse).expect("body");
+        assert!(text.contains("unwrap"), "def span text: {text}");
+        // A ghost id resolves to None (fail-safe).
+        assert!(symbol_body_text(&os, &ix, Hash::of(b"ghost")).is_none());
+    }
+
+    #[test]
+    fn deposit_symbol_note_is_served_fresh_against_its_own_snapshot() {
+        // THE load-bearing invariant: stamped with anchor_content_hash, so a note
+        // re-derives to Fresh against the very snapshot it was minted on.
+        let (_t, os, _r, ix, store) =
+            fixture("pub fn parse(s: &str) -> u32 { s.parse().unwrap() }\n");
+        let parse = *ix
+            .by_name
+            .get("parse")
+            .and_then(|v| v.first())
+            .expect("parse");
+        let facet = detect_panics("s.parse().unwrap()").expect("panics");
+        let b = deposit_symbol_note(&os, &store, &ix, parse, &facet).expect("deposit");
+        assert_eq!(b.kind, BeliefKind::SymbolNote);
+        assert_eq!(b.tier, Tier::Structure); // authority facet
+        assert_eq!(b.anchor.symbols, vec![parse]);
+        assert_eq!(b.freshness.stamp, anchor_content_hash(&ix, &[parse]));
+        // Fresh against its own index (would be Stale if stamped with Hash::of(claim)).
+        assert_eq!(
+            crate::belief_context::belief_live_status(&b, &ix),
+            BeliefStatus::Fresh
+        );
+    }
+
+    #[test]
+    fn deposit_symbol_note_is_content_addressed_idempotent_and_tier_honest() {
+        let (_t, os, _r, ix, store) =
+            fixture("pub fn parse(s: &str) -> u32 { s.parse().unwrap() }\n");
+        let parse = *ix
+            .by_name
+            .get("parse")
+            .and_then(|v| v.first())
+            .expect("parse");
+        let panics = detect_panics("x.unwrap()").expect("panics");
+        let b1 = deposit_symbol_note(&os, &store, &ix, parse, &panics).expect("d1");
+        let b2 = deposit_symbol_note(&os, &store, &ix, parse, &panics).expect("d2");
+        assert_eq!(
+            b1.belief_id, b2.belief_id,
+            "same facet => same id (idempotent)"
+        );
+        let loaded = crate::belief_log::load_beliefs(&os, &store).expect("load");
+        assert_eq!(
+            loaded
+                .iter()
+                .filter(|x| x.belief_id == b1.belief_id)
+                .count(),
+            1
+        );
+        // A heuristic facet is deposited advisory (Corroborated), not authority.
+        let io = detect_io("println!(\"x\")").expect("io");
+        let bio = deposit_symbol_note(&os, &store, &ix, parse, &io).expect("dio");
+        assert_eq!(bio.tier, Tier::Corroborated);
+        assert!(!bio.tier.is_authority());
+    }
+
+    // ── Task 3: deposit_symbol_notes_for_snapshot ────────────────────────────
+
+    #[test]
+    fn driver_deposits_a_note_for_a_panicking_fn_and_none_for_a_clean_fn() {
+        let (_t, os, _r, ix, store) = fixture(
+            "pub fn parse(s: &str) -> u32 { s.parse().unwrap() }\npub fn total() -> usize { 0 }\n",
+        );
+        let parse = *ix
+            .by_name
+            .get("parse")
+            .and_then(|v| v.first())
+            .expect("parse");
+        let total = *ix
+            .by_name
+            .get("total")
+            .and_then(|v| v.first())
+            .expect("total");
+
+        let deposited = deposit_symbol_notes_for_snapshot(&os, &store, &ix).expect("drive");
+        // parse got a panics note; total (clean) got nothing (no false positive).
+        assert!(deposited
+            .iter()
+            .any(|b| b.anchor.symbols == vec![parse] && b.claim.contains("may panic")));
+        assert!(!deposited.iter().any(|b| b.anchor.symbols == vec![total]));
+
+        // Deterministic + idempotent: a second drive deposits nothing new.
+        let again = deposit_symbol_notes_for_snapshot(&os, &store, &ix).expect("drive2");
+        assert_eq!(again, deposited, "driver is deterministic + idempotent");
+        let loaded = crate::belief_log::load_beliefs(&os, &store).expect("load");
+        assert_eq!(
+            loaded.len(),
+            deposited.len(),
+            "no duplicate rows on re-drive"
+        );
+    }
+
+    #[test]
+    fn driver_on_a_repo_with_no_facets_deposits_nothing() {
+        let (_t, os, _r, ix, store) = fixture("pub fn add(a: u32, b: u32) -> u32 { a + b }\n");
+        let deposited = deposit_symbol_notes_for_snapshot(&os, &store, &ix).expect("drive");
+        assert!(deposited.is_empty(), "clean snapshot => no notes");
+        assert!(crate::belief_log::load_beliefs(&os, &store)
+            .expect("load")
+            .is_empty());
     }
 }
