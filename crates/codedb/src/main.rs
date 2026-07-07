@@ -325,6 +325,31 @@ enum Cmd {
     /// Demonstrate the closed inner loop: an R1 task deposits a `FailureFact`
     /// that warns a later task at the same site (deterministic, no model needed).
     DemoFeedback,
+    /// Run the UNDERSTAND (b) served-vs-cold experiment (seeded mechanism demo).
+    ///
+    /// Runs the agentic editor twice per scenario — SERVED (structural SymbolNote
+    /// for the edit's dependency in context) vs COLD (identical context, note
+    /// withheld) — and produces a real UnderstandVerdict. `--editor azure` spends $.
+    UnderstandServedVsCold {
+        /// `mock` (deterministic wiring, no network) or `azure` (real run, spends $).
+        #[arg(long, default_value = "mock")]
+        editor: String,
+        /// Agentic turn ceiling per arm (only used with `--editor azure`).
+        #[arg(long, default_value_t = 6)]
+        turns: u32,
+        /// Number of gate scenarios to run (small by design — controls $).
+        #[arg(long, default_value_t = 1)]
+        gate_scenarios: usize,
+        /// `cargo test` timeout in seconds per arm turn.
+        #[arg(long, default_value_t = 180)]
+        timeout_secs: u64,
+        /// Path to the pre-registered `understand-gate-config.json`.
+        #[arg(long)]
+        gate_config: PathBuf,
+        /// Write the Markdown report to this path (stdout if omitted).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 /// Phase 07 gate sub-commands.
@@ -1515,6 +1540,68 @@ fn main() -> anyhow::Result<()> {
                 print!("{}", render_blast_radius(&packet));
             } else {
                 println!("{}", serde_json::to_string_pretty(&packet)?);
+            }
+        }
+        Cmd::UnderstandServedVsCold {
+            editor,
+            turns,
+            gate_scenarios,
+            timeout_secs,
+            gate_config,
+            out,
+        } => {
+            use codedb_bench::edit_stage::MockEditor;
+            use codedb_bench::understand_gate::UnderstandGateConfig;
+            use understand_run::{render_report, run_understand, ArmEditor};
+
+            let cfg: UnderstandGateConfig = serde_json::from_slice(
+                &std::fs::read(&gate_config)
+                    .with_context(|| format!("read {}", gate_config.display()))?,
+            )
+            .with_context(|| "parse understand-gate-config JSON")?;
+            let timeout = Duration::from_secs(timeout_secs);
+
+            // Borrow-checker dance mirrors BenchCmd::Run: init the chosen editor once.
+            let mock_editor;
+            let azure_editor;
+            let run = match editor.as_str() {
+                "mock" => {
+                    mock_editor = MockEditor::returning("");
+                    let arm = ArmEditor::Mock(&mock_editor);
+                    run_understand(&cfg, &arm, &arm, "mock", gate_scenarios, timeout)?
+                }
+                "azure" => {
+                    azure_editor = codedb_bench::azure_editor::AzureOpenAiEditor::from_env()
+                        .map_err(|e| anyhow::anyhow!("--editor azure: {e}"))?;
+                    let id = azure_editor.id();
+                    let served = ArmEditor::Azure(&azure_editor, turns);
+                    let cold = ArmEditor::Azure(&azure_editor, turns);
+                    run_understand(&cfg, &served, &cold, &id, gate_scenarios, timeout)?
+                }
+                other => anyhow::bail!("unknown --editor '{other}' (supported: mock, azure)"),
+            };
+
+            let md = render_report(&run, &cfg);
+            match &out {
+                Some(path) => {
+                    if let Some(p) = path.parent() {
+                        std::fs::create_dir_all(p).ok();
+                    }
+                    std::fs::write(path, &md)
+                        .with_context(|| format!("write {}", path.display()))?;
+                    eprintln!("understand report written to {}", path.display());
+                }
+                None => print!("{md}"),
+            }
+            eprintln!("Verdict: {:?}", run.verdict);
+            // CI-usable exit: 0 Pass, 3 PendingModel, 1 Fail/Inconclusive.
+            use codedb_bench::understand_gate::UnderstandVerdict;
+            match run.verdict {
+                UnderstandVerdict::Pass => {}
+                UnderstandVerdict::PendingModel(_) => std::process::exit(3),
+                UnderstandVerdict::Fail(_) | UnderstandVerdict::Inconclusive(_) => {
+                    std::process::exit(1)
+                }
             }
         }
     }

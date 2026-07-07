@@ -1,0 +1,11 @@
+{
+  "benchmark_repo_sha": "seeded-understand-demo",
+  "token_budget": 4000,
+  "tokenizer_id": "chars/4",
+  "editor_model": "azure:gpt-4o",
+  "min_served_surfacing": 1.0,
+  "max_cold_surfacing": 0.0,
+  "min_turns_saved": 0.5,
+  "held_out_window_ids": ["hold-scenario"],
+  "gate_window_ids": ["demo-scenario-1"]
+}
