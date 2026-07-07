@@ -111,6 +111,7 @@ fn served_surfaces_note_cold_does_not_and_gate_is_pending_model() {
         editor_model: "mock".into(),
         min_served_surfacing: 1.0,
         max_cold_surfacing: 0.0,
+        min_turns_saved: 0.0,
         held_out_window_ids: BTreeSet::from(["hold".into()]),
         gate_window_ids: BTreeSet::from(["w1".into()]),
     };
@@ -121,6 +122,7 @@ fn served_surfaces_note_cold_does_not_and_gate_is_pending_model() {
         served_surfacing: served.fraction(),
         cold_surfacing: cold.fraction(),
         windows: 1,
+        safety: None,
     };
     assert!(codedb_bench::understand_gate::assert_understand_split_honored(&cfg).is_ok());
     assert!(

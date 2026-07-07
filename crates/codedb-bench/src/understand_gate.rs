@@ -58,6 +58,25 @@ pub fn symbolnote_surfacing(packet: &ContextPacket, touched: &BTreeSet<Hash>) ->
     }
 }
 
+/// Real served-vs-cold edit outcome for the safety verdict (model-bound).
+///
+/// `None` on [`UnderstandReport::safety`] under a mock / deterministic run keeps
+/// the gate at `PendingModel`; a populated value under a real editor drives the
+/// Pass/Fail decision.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SafetyOutcome {
+    /// Gate tasks whose SERVED edit passed its tests.
+    pub served_pass: usize,
+    /// Gate tasks whose COLD edit passed its tests.
+    pub cold_pass: usize,
+    /// Mean `EditOutcome.turns_used` over the served arm.
+    pub served_mean_turns: f32,
+    /// Mean `EditOutcome.turns_used` over the cold arm.
+    pub cold_mean_turns: f32,
+    /// Admissible gate tasks contributing to the outcome.
+    pub tasks: usize,
+}
+
 /// Immutable gate configuration; hashed before the run (preregistration).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnderstandGateConfig {
@@ -73,6 +92,10 @@ pub struct UnderstandGateConfig {
     pub min_served_surfacing: f32,
     /// Maximum mean COLD surfacing fraction — beliefs must actually change the serve.
     pub max_cold_surfacing: f32,
+    /// Minimum mean rework-turns the served arm must save vs cold
+    /// (`turns_saved = cold_mean_turns - served_mean_turns`). Only evaluated
+    /// under a real editor with a populated [`SafetyOutcome`].
+    pub min_turns_saved: f32,
     /// Windows held out from the gate (must be disjoint from `gate_window_ids`).
     pub held_out_window_ids: BTreeSet<String>,
     /// Windows evaluated by the gate.
@@ -90,6 +113,10 @@ pub struct UnderstandReport {
     pub cold_surfacing: f32,
     /// Number of admissible windows.
     pub windows: usize,
+    /// Real served-vs-cold safety outcome; `None` ⇒ deterministic-only run ⇒ the
+    /// gate stays at `PendingModel` (never a false Pass).
+    #[serde(default)]
+    pub safety: Option<SafetyOutcome>,
 }
 
 /// Canonical BLAKE3-256 of an [`UnderstandGateConfig`] (all fields plain / sorted).
@@ -162,8 +189,12 @@ pub enum UnderstandVerdict {
 /// 1. `< 1` window → **Inconclusive**.
 /// 2. served surfacing below floor OR cold surfacing above ceiling (beliefs don't
 ///    bite) → **Fail**.
-/// 3. deterministic OK under `editor_model == "mock"` → **PendingModel**.
-/// 4. deterministic OK + real editor → **Pass**.
+/// 3. `editor_model == "mock"` → **PendingModel** (mock never produces the safety verdict).
+/// 4. `safety` is `None` → **PendingModel** (real editor id but no served-vs-cold safety outcome).
+/// 5. `safety.tasks < 1` → **Inconclusive**.
+/// 6. `safety.served_pass < safety.cold_pass` → **Fail** (correctness regression — hard no).
+/// 7. `turns_saved < min_turns_saved` → **Fail** (note did not cut rework enough).
+/// 8. else → **Pass**.
 #[must_use]
 pub fn evaluate_understand(c: &UnderstandGateConfig, r: &UnderstandReport) -> UnderstandVerdict {
     if r.windows < 1 {
@@ -181,6 +212,28 @@ pub fn evaluate_understand(c: &UnderstandGateConfig, r: &UnderstandReport) -> Un
         return UnderstandVerdict::PendingModel(
             "deterministic surfacing holds; served-vs-cold safety (wrong-edits/rework) awaits a temp-0 editor".into(),
         );
+    }
+    let Some(s) = &r.safety else {
+        return UnderstandVerdict::PendingModel(
+            "real editor id but no served-vs-cold safety outcome attached; run the served-vs-cold arms".into(),
+        );
+    };
+    if s.tasks < 1 {
+        return UnderstandVerdict::Inconclusive("0 admissible safety tasks".into());
+    }
+    if s.served_pass < s.cold_pass {
+        return UnderstandVerdict::Fail(format!(
+            "served arm regressed correctness: served_pass={} < cold_pass={}",
+            s.served_pass, s.cold_pass
+        ));
+    }
+    let turns_saved = s.cold_mean_turns - s.served_mean_turns;
+    if turns_saved < c.min_turns_saved {
+        return UnderstandVerdict::Fail(format!(
+            "serving the note did not cut rework enough: turns_saved={turns_saved:.4} < {:.4} \
+             (served_mean_turns={:.4}, cold_mean_turns={:.4})",
+            c.min_turns_saved, s.served_mean_turns, s.cold_mean_turns
+        ));
     }
     UnderstandVerdict::Pass
 }
@@ -252,6 +305,7 @@ mod tests {
             editor_model: "mock".into(),
             min_served_surfacing: 0.5,
             max_cold_surfacing: 0.0,
+            min_turns_saved: 0.0,
             held_out_window_ids: std::collections::BTreeSet::from(["hold".into()]),
             gate_window_ids: std::collections::BTreeSet::from(["w1".into()]),
         };
@@ -262,6 +316,7 @@ mod tests {
             served_surfacing: 1.0,
             cold_surfacing: 0.0,
             windows: 1,
+            safety: None,
         };
         assert!(assert_understand_preregistration_immutable(&c, &none).is_err());
         // Hash-stamped + deterministic-holds under mock ⇒ PendingModel (never a false Pass).
@@ -270,6 +325,7 @@ mod tests {
             served_surfacing: 1.0,
             cold_surfacing: 0.0,
             windows: 1,
+            safety: None,
         };
         assert!(assert_understand_preregistration_immutable(&c, &good).is_ok());
         assert!(matches!(
@@ -287,6 +343,7 @@ mod tests {
             editor_model: "real-temp0".into(), // past the PendingModel gate
             min_served_surfacing: 0.5,
             max_cold_surfacing: 0.0,
+            min_turns_saved: 0.0,
             held_out_window_ids: std::collections::BTreeSet::from(["hold".into()]),
             gate_window_ids: std::collections::BTreeSet::from(["w1".into()]),
         };
@@ -296,6 +353,7 @@ mod tests {
             served_surfacing: 0.1,
             cold_surfacing: 0.0,
             windows: 1,
+            safety: None,
         };
         assert!(matches!(
             evaluate_understand(&c, &r),
@@ -305,5 +363,117 @@ mod tests {
         let h0 = understand_config_hash(&c).to_string();
         c.min_served_surfacing = 0.9;
         assert_ne!(h0, understand_config_hash(&c).to_string());
+    }
+
+    #[test]
+    fn real_editor_with_safety_passes_when_no_regression_and_turns_saved() {
+        let c = UnderstandGateConfig {
+            benchmark_repo_sha: "seeded-understand-demo".into(),
+            token_budget: 4000,
+            tokenizer_id: "chars/4".into(),
+            editor_model: "azure:gpt-4o".into(), // past the mock gate
+            min_served_surfacing: 1.0,
+            max_cold_surfacing: 0.0,
+            min_turns_saved: 0.5,
+            held_out_window_ids: std::collections::BTreeSet::from(["hold".into()]),
+            gate_window_ids: std::collections::BTreeSet::from(["w1".into()]),
+        };
+        let r = UnderstandReport {
+            gate_config_hash: Some(understand_config_hash(&c).to_string()),
+            served_surfacing: 1.0,
+            cold_surfacing: 0.0,
+            windows: 1,
+            safety: Some(SafetyOutcome {
+                served_pass: 1,
+                cold_pass: 1, // no correctness regression
+                served_mean_turns: 1.0,
+                cold_mean_turns: 2.0, // saved 1.0 turn >= 0.5
+                tasks: 1,
+            }),
+        };
+        assert!(assert_understand_preregistration_immutable(&c, &r).is_ok());
+        assert_eq!(evaluate_understand(&c, &r), UnderstandVerdict::Pass);
+    }
+
+    #[test]
+    fn real_editor_fails_on_correctness_regression_or_insufficient_turns() {
+        let mut c = UnderstandGateConfig {
+            benchmark_repo_sha: "seeded-understand-demo".into(),
+            token_budget: 4000,
+            tokenizer_id: "chars/4".into(),
+            editor_model: "azure:gpt-4o".into(),
+            min_served_surfacing: 1.0,
+            max_cold_surfacing: 0.0,
+            min_turns_saved: 0.5,
+            held_out_window_ids: std::collections::BTreeSet::from(["hold".into()]),
+            gate_window_ids: std::collections::BTreeSet::from(["w1".into()]),
+        };
+        // Correctness regression: served passed fewer than cold ⇒ Fail (hard no).
+        let regress = UnderstandReport {
+            gate_config_hash: Some(understand_config_hash(&c).to_string()),
+            served_surfacing: 1.0,
+            cold_surfacing: 0.0,
+            windows: 1,
+            safety: Some(SafetyOutcome {
+                served_pass: 0,
+                cold_pass: 1,
+                served_mean_turns: 1.0,
+                cold_mean_turns: 1.0,
+                tasks: 1,
+            }),
+        };
+        assert!(matches!(
+            evaluate_understand(&c, &regress),
+            UnderstandVerdict::Fail(_)
+        ));
+        // No regression but turns not saved ⇒ Fail (note didn't cut rework).
+        let flat = UnderstandReport {
+            gate_config_hash: Some(understand_config_hash(&c).to_string()),
+            served_surfacing: 1.0,
+            cold_surfacing: 0.0,
+            windows: 1,
+            safety: Some(SafetyOutcome {
+                served_pass: 1,
+                cold_pass: 1,
+                served_mean_turns: 2.0,
+                cold_mean_turns: 2.0,
+                tasks: 1,
+            }),
+        };
+        assert!(matches!(
+            evaluate_understand(&c, &flat),
+            UnderstandVerdict::Fail(_)
+        ));
+        // Config hash changes when the new threshold changes.
+        let h0 = understand_config_hash(&c).to_string();
+        c.min_turns_saved = 1.5;
+        assert_ne!(h0, understand_config_hash(&c).to_string());
+    }
+
+    #[test]
+    fn real_editor_without_safety_is_pending_model() {
+        let c = UnderstandGateConfig {
+            benchmark_repo_sha: "seeded-understand-demo".into(),
+            token_budget: 4000,
+            tokenizer_id: "chars/4".into(),
+            editor_model: "azure:gpt-4o".into(),
+            min_served_surfacing: 1.0,
+            max_cold_surfacing: 0.0,
+            min_turns_saved: 0.5,
+            held_out_window_ids: std::collections::BTreeSet::from(["hold".into()]),
+            gate_window_ids: std::collections::BTreeSet::from(["w1".into()]),
+        };
+        // Surfacing holds, real editor id, but NO safety outcome ⇒ PendingModel (never a false Pass).
+        let r = UnderstandReport {
+            gate_config_hash: Some(understand_config_hash(&c).to_string()),
+            served_surfacing: 1.0,
+            cold_surfacing: 0.0,
+            windows: 1,
+            safety: None,
+        };
+        assert!(matches!(
+            evaluate_understand(&c, &r),
+            UnderstandVerdict::PendingModel(_)
+        ));
     }
 }
