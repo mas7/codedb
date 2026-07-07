@@ -9,3 +9,7 @@ proptest-regressions/
 /st-*/
 *.log
 .azure.env
+
+# UNDERSTAND experiment emitted bundles (large sealed-prompt sets, ephemeral)
+/tools/understand/stage1_bundle_*/
+__pycache__/
