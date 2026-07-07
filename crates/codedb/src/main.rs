@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 mod feedback;
 mod storyline_b;
+mod understand_run;
 use anyhow::Context;
 use clap::{Parser, Subcommand, ValueEnum};
 use codedb_barrier::barrier::{WriteDecision, WriteIntent};
