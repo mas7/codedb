@@ -36,4 +36,5 @@ pub mod reason_guard;
 pub mod record;
 pub mod store_log;
 pub mod supersede;
+pub mod symbol_note;
 pub mod view;
