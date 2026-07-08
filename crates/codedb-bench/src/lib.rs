@@ -20,6 +20,7 @@ pub mod report;
 pub mod run;
 pub mod served;
 pub mod snapshot;
+pub mod sweep_impact;
 pub mod tokens;
 pub mod types;
 pub mod understand_gate;

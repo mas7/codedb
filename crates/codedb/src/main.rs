@@ -417,6 +417,26 @@ enum BenchCmd {
         #[arg(long)]
         gate_config: Option<PathBuf>,
     },
+    /// Run the model-free IMPACT-axis sweep (blast-radius frontier vs name-grep
+    /// caller baseline) and write `impact_report.json` + a Markdown table.
+    ///
+    /// 100% model-free: structural graph + `git grep`, zero LLM, no editor. The
+    /// depth lever (`--depths`) is a code lever exercised by the IMPACT arm, not
+    /// an env var. Reuses the SAME git-replay task enumeration as `bench run`.
+    Impact {
+        /// The git repository to sweep.
+        #[arg(long)]
+        repo: PathBuf,
+        /// Maximum number of replay tasks (`all` = no limit, capped at 10 000).
+        #[arg(long, default_value = "20")]
+        tasks: String,
+        /// Comma-separated frontier depths to sweep (the code lever).
+        #[arg(long, default_value = "0,1,2")]
+        depths: String,
+        /// Output directory for `impact_report.json` + `impact_table.md`.
+        #[arg(long, default_value = "impact-out")]
+        out: PathBuf,
+    },
     /// Run the P6 longitudinal served-vs-cold experiment and write results.
     Longitudinal {
         /// The git repository to replay.
@@ -785,6 +805,66 @@ fn main() -> anyhow::Result<()> {
 
                 // Print the table.
                 println!("{}", codedb_bench::report::render_table(&report));
+                println!("report written to: {}", out.display());
+            }
+            BenchCmd::Impact {
+                repo,
+                tasks,
+                depths,
+                out,
+            } => {
+                use codedb_bench::impact_report::write_impact_json;
+                use codedb_bench::sweep_impact::{
+                    render_impact_table, run_impact_sweep, ImpactSweepConfig,
+                };
+
+                // Parse --tasks: "all" → 10_000, otherwise a usize.
+                let max_tasks: usize = if tasks.eq_ignore_ascii_case("all") {
+                    10_000
+                } else {
+                    tasks.parse::<usize>().with_context(|| {
+                        format!("--tasks must be a number or 'all', got '{tasks}'")
+                    })?
+                };
+
+                // Parse --depths: comma-separated u32 list.
+                let depths: Vec<u32> = depths
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| {
+                        s.parse::<u32>()
+                            .with_context(|| format!("--depths entry '{s}' is not a u32"))
+                    })
+                    .collect::<anyhow::Result<Vec<u32>>>()?;
+                anyhow::ensure!(!depths.is_empty(), "--depths must list at least one depth");
+
+                let cfg = ImpactSweepConfig::new(repo.clone(), max_tasks, depths);
+                let result = run_impact_sweep(&cfg)
+                    .with_context(|| format!("impact sweep failed for {}", repo.display()))?;
+
+                // Persist impact_report.json (+ impact_per_task.json) and the table.
+                write_impact_json(&result.report, &out)
+                    .with_context(|| format!("write impact report to {}", out.display()))?;
+                let table = render_impact_table(std::slice::from_ref(&result));
+                std::fs::create_dir_all(&out)
+                    .with_context(|| format!("create out dir {}", out.display()))?;
+                std::fs::write(out.join("impact_table.md"), &table)
+                    .with_context(|| format!("write impact_table.md to {}", out.display()))?;
+
+                let head = repo_head_sha(&repo);
+                println!(
+                    "repo HEAD:  {}",
+                    if head.is_empty() { "(unknown)" } else { &head }
+                );
+                println!("max_tasks:  {max_tasks}");
+                println!("depths:     {:?}", cfg.depths);
+                println!(
+                    "scored:     {}/{} tasks had a non-empty ripple",
+                    result.n_scored, result.n_total
+                );
+                println!();
+                print!("{table}");
                 println!("report written to: {}", out.display());
             }
             BenchCmd::Longitudinal {
