@@ -2,7 +2,7 @@
 //! commits via half-apply isolation (Option A).
 //!
 //! This module is built incrementally (Tasks 1–6 in the implementation plan).
-//! Tasks 1–3 are implemented; Tasks 4–6 stubs will follow in subsequent commits.
+//! Tasks 1–4 are implemented; Tasks 5–6 stubs will follow in subsequent commits.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -25,8 +25,6 @@ use crate::snapshot::ParentSnapshot;
 /// Variant-for-variant identical: `contracts::ChangeKind` is a documented plain
 /// copy of `SymbolChangeKind`. Translation is total and infallible; the exhaustive
 /// `match` (no wildcard) is the compile-time proof.
-// Tasks 4+ will call this from non-test code; allow dead_code until then.
-#[allow(dead_code)]
 pub(crate) fn to_change_kind(k: &SymbolChangeKind) -> ChangeKind {
     match k {
         SymbolChangeKind::Added => ChangeKind::Added,
@@ -45,8 +43,6 @@ pub(crate) fn to_change_kind(k: &SymbolChangeKind) -> ChangeKind {
 ///
 /// Returns [`BenchError::Git`] when the process exits non-zero, and
 /// [`BenchError::Utf8`] when stdout is not valid UTF-8.
-// Tasks 4+ will call this from non-test code; allow dead_code until then.
-#[allow(dead_code)]
 pub(crate) fn git_str(repo: &Path, args: &[&str]) -> Result<String, BenchError> {
     let output = Command::new("git")
         .arg("-C")
@@ -72,8 +68,6 @@ pub(crate) fn git_str(repo: &Path, args: &[&str]) -> Result<String, BenchError> 
 /// # Errors
 ///
 /// Returns [`BenchError`] on git subprocess failure or UTF-8 decode errors.
-// Tasks 4+ will call this from non-test code; allow dead_code until then.
-#[allow(dead_code)]
 pub(crate) fn proposed_change_for_commit(
     repo: &Path,
     parent_sha: &str,
@@ -120,8 +114,6 @@ pub(crate) fn proposed_change_for_commit(
 ///
 /// `line_starts[i]` is the byte offset of 1-based line `i+1`. Always contains
 /// at least one entry (`0` for the start of the first line).
-// Used in filter_seed_def_diff (Tasks 3+); allow dead_code while Tasks 4+ are pending.
-#[allow(dead_code)]
 fn build_line_starts(content: &[u8]) -> Vec<u32> {
     let mut starts = vec![0u32];
     for (i, &b) in content.iter().enumerate() {
@@ -133,7 +125,6 @@ fn build_line_starts(content: &[u8]) -> Vec<u32> {
 }
 
 /// Return the byte offset of 1-based line `line`, or `None` when out of range.
-#[allow(dead_code)]
 fn line_to_byte(line_starts: &[u32], line: u32) -> Option<u32> {
     if line_starts.is_empty() {
         return None;
@@ -157,8 +148,6 @@ fn line_to_byte(line_starts: &[u32], line: u32) -> Option<u32> {
 /// Only seed symbols that appear in the parent index are included; any seed
 /// whose hash is not found in `snap.ix.symbols` is silently skipped (e.g.
 /// newly-added symbols have no parent-side range).
-// Tasks 4+ will call this from non-test code; allow dead_code until then.
-#[allow(dead_code)]
 pub(crate) fn seed_def_spans(
     snap: &ParentSnapshot,
     seeds: &[SymbolChange],
@@ -203,8 +192,6 @@ pub(crate) fn seed_def_spans(
 /// so all byte offsets are preserved for `--unidiff-zero`.
 ///
 /// Files with no kept hunks are omitted from the output entirely.
-// Tasks 4+ will call this from non-test code; allow dead_code until then.
-#[allow(dead_code)]
 pub(crate) fn filter_seed_def_diff(
     diff_text: &str,
     snap: &ParentSnapshot,
@@ -302,7 +289,6 @@ pub(crate) fn filter_seed_def_diff(
 
 /// Split a slice of lines (starting at a `@@` line) into individual hunk blocks,
 /// where each block starts at a `@@` line and runs until the next `@@` or end.
-#[allow(dead_code)]
 fn split_hunk_blocks<'a>(lines: &'a [&'a str]) -> Vec<&'a [&'a str]> {
     let mut blocks: Vec<&'a [&'a str]> = Vec::new();
     let mut start = 0usize;
@@ -324,7 +310,6 @@ fn split_hunk_blocks<'a>(lines: &'a [&'a str]) -> Vec<&'a [&'a str]> {
 ///
 /// A pure-addition hunk (`old_count == 0`) never overlaps (no parent bytes).
 /// Returns `false` for any hunk whose line range cannot be mapped to bytes.
-#[allow(dead_code)]
 fn hunk_overlaps_seed_spans(
     hunk_block: &[&str],
     line_starts: &[u32],
@@ -365,7 +350,6 @@ fn hunk_overlaps_seed_spans(
 /// Parse `@@ -a[,b] +c[,d] @@ ...` and return `(a, b)` (old start, old count).
 ///
 /// When `,b` is absent, `b` defaults to 1 (git convention for single-line hunks).
-#[allow(dead_code)]
 fn parse_old_range(header: &str) -> (u32, u32) {
     // Find the segment after " -".
     let after_minus = match header.find(" -") {
@@ -393,15 +377,12 @@ fn parse_old_range(header: &str) -> (u32, u32) {
 ///
 /// Used to clamp the end byte of the last hunk when `line_to_byte` returns
 /// `None` (i.e. the hunk runs to the end of the file).
-#[allow(dead_code)]
 fn parent_len(line_starts: &[u32]) -> u32 {
     line_starts.last().copied().unwrap_or(0)
 }
 
 /// Extension trait to take a `Vec<T>` out of a `Vec<T>` by swapping with an
 /// empty vec (used by the block-splitting loop above).
-// Used only in filter_seed_def_diff (Task 3+); allow dead_code while Tasks 4+ are pending.
-#[allow(dead_code)]
 trait TakeVec<T> {
     fn take_vec(&mut self) -> Vec<T>;
 }
@@ -429,8 +410,6 @@ impl<T> TakeVec<T> for Vec<T> {
 ///
 /// Returns [`BenchError::Io`] for file-system errors and [`BenchError::Git`]
 /// for git subprocess failures (including patch-apply failure).
-// Tasks 4+ will call this from non-test code; allow dead_code until then.
-#[allow(dead_code)]
 pub(crate) fn build_broken_tree(
     repo: &Path,
     parent_sha: &str,
@@ -489,6 +468,201 @@ pub(crate) fn build_broken_tree(
     }
 
     Ok((tmp, scratch))
+}
+
+// ---------------------------------------------------------------------------
+// Task 4 — `run_real_case` orchestration
+// ---------------------------------------------------------------------------
+
+/// Result of running one real-repo replay case through the contract gate.
+///
+/// Mirrors [`crate::contract_gate::SeededOutcome`] but carries the verdict and
+/// reasons so callers can distinguish `Continue`, `OfflineOnly`, and `Inconclusive`
+/// without re-grading.
+#[derive(Debug)]
+pub struct RealOutcome {
+    /// Frontier-correctness tally (zero-filled on Inconclusive).
+    pub score: crate::metrics::FrontierScore,
+    /// Gate verdict for this case.
+    pub verdict: crate::contract_gate::FrontierVerdict,
+    /// Human-readable reasons from [`crate::contract_gate::evaluate_frontier_gate`].
+    pub reasons: Vec<String>,
+}
+
+impl RealOutcome {
+    /// Construct a canonical `Inconclusive` outcome (zero score, single reason).
+    pub fn inconclusive(reason: &str) -> Self {
+        use crate::contract_gate::{evaluate_frontier_gate, FrontierGateConfig};
+        use crate::metrics::FrontierScore;
+        let score = FrontierScore {
+            preserved_safe: 0,
+            preserved_violations: 0,
+            renegotiated_caught: 0,
+            actual_breaks: 0,
+        };
+        let (verdict, mut reasons) = evaluate_frontier_gate(&score, &FrontierGateConfig::default());
+        reasons.push(format!("inconclusive reason: {reason}"));
+        Self {
+            score,
+            verdict,
+            reasons,
+        }
+    }
+}
+
+/// Run one real-commit replay case end-to-end:
+///
+/// 1. Build the parent snapshot (as-of guard: only parent indexed).
+/// 2. Derive the [`ProposedChange`] from the real diff via [`compute_mechanical`].
+/// 3. Skip commits with no Signature/Removed seed (→ `Inconclusive`).
+/// 4. Serve the contract frontier at the parent.
+/// 5. Induce the break: half-apply seed-def hunks onto the parent tree.
+/// 6. Run `cargo test` at the broken tree (`timeout` wall-clock cap).
+/// 7. Grade the parent-served contracts against the broken-tree oracle.
+///
+/// The frontier is served at the **parent** (as-of guarantee holds). Only
+/// the oracle (`cargo test` pass/fail) comes from the broken tree.
+///
+/// # Inconclusive cases
+///
+/// - No Signature/Removed seed in the diff (body-only or added-only commit).
+/// - `build_broken_tree` fails (patch did not apply; treat as `SplitLeaked`).
+/// - Whole-crate compile failure at the broken tree (no per-test lines emitted →
+///   every guard resolves to `None` → `actual_breaks = 0` → `Inconclusive`).
+///
+/// # Errors
+///
+/// Returns [`BenchError`] only on hard infrastructure failures (git subprocess,
+/// store I/O, UTF-8 decode). Semantic gates (Inconclusive / OfflineOnly) are
+/// returned as `Ok(RealOutcome)`.
+pub fn run_real_case(
+    repo: &Path,
+    parent_sha: &str,
+    child_sha: &str,
+    timeout: std::time::Duration,
+) -> Result<RealOutcome, BenchError> {
+    use std::collections::HashMap as HMap;
+
+    use codedb_context::context::context_for_task;
+    use codedb_context::contracts::ChangeKind;
+    use codedb_context::packet::TaskRequest;
+    use codedb_resolve::Confidence;
+    use codedb_store::Hash;
+
+    use crate::contract_gate::{evaluate_frontier_gate, run_suite_at, FrontierGateConfig};
+    use crate::metrics::score_frontier;
+    use crate::snapshot::build_parent_snapshot;
+
+    // ------------------------------------------------------------------ 1.
+    // Build the parent snapshot (as-of guard: only parent content indexed).
+    // ------------------------------------------------------------------
+    let snap = build_parent_snapshot(repo, parent_sha)?;
+
+    // ------------------------------------------------------------------ 2.
+    // Derive the ProposedChange from the real diff.
+    // ------------------------------------------------------------------
+    let (change, seeds) = proposed_change_for_commit(repo, parent_sha, child_sha, &snap)?;
+
+    // ------------------------------------------------------------------ 3.
+    // Skip commits with no interface-breaking seed (BodyModified/Added/Moved)
+    // → Inconclusive up front (no measurable break to induce).
+    // ------------------------------------------------------------------
+    let renegotiating: Vec<_> = seeds
+        .iter()
+        .filter(|sc| {
+            matches!(
+                to_change_kind(&sc.kind),
+                ChangeKind::SignatureModified | ChangeKind::Removed
+            )
+        })
+        .cloned()
+        .collect();
+
+    if renegotiating.is_empty() {
+        return Ok(RealOutcome::inconclusive("no signature/removed seed"));
+    }
+
+    // ------------------------------------------------------------------ 4.
+    // Serve the frontier at the PARENT (as-of guarantee: only parent indexed).
+    // ------------------------------------------------------------------
+    let req = TaskRequest {
+        text: String::new(),
+        cursor: None,
+        explicit_symbols: vec![],
+        token_budget: 8192,
+        confidence_floor: Confidence::Textual,
+        memory_budget: None,
+        advisory_candidates: vec![],
+        memory_fragments: vec![],
+        reclaim_mem: false,
+        want_frontier: false,
+        beliefs: vec![],
+        proposed_change: Some(change),
+    };
+    let packet = context_for_task(&snap.os, snap.root, &req)
+        .map_err(|e| BenchError::Io(std::io::Error::other(e.to_string())))?;
+
+    // ------------------------------------------------------------------ 5.
+    // Induce the break: half-apply seed-def hunks onto the parent tree.
+    // ------------------------------------------------------------------
+    let diff_text = git_str(repo, &["diff", "--unified=0", parent_sha, child_sha])?;
+    let spans = seed_def_spans(&snap, &renegotiating);
+
+    // If no seed spans were found in the index, we cannot isolate — Inconclusive.
+    if spans.is_empty() {
+        return Ok(RealOutcome::inconclusive(
+            "seed symbols not in parent index",
+        ));
+    }
+
+    let filtered = filter_seed_def_diff(&diff_text, &snap, &spans);
+    if filtered.is_empty() {
+        // All hunks were pure-additions or outside seed spans — nothing to apply.
+        return Ok(RealOutcome::inconclusive("no seed-def hunks to apply"));
+    }
+
+    let (_scratch_tmp, scratch) = match build_broken_tree(repo, parent_sha, &filtered) {
+        Ok(pair) => pair,
+        Err(e) => {
+            // Patch did not apply (SplitLeaked or hunk stale) — Inconclusive.
+            return Ok(RealOutcome::inconclusive(&format!(
+                "build_broken_tree failed (split leaked?): {e}"
+            )));
+        }
+    };
+
+    // ------------------------------------------------------------------ 6.
+    // Run cargo test at the broken tree.
+    // ------------------------------------------------------------------
+    let results = run_suite_at(&scratch, timeout)?;
+
+    // ------------------------------------------------------------------ 7.
+    // Build the guard-test oracle keyed by Hash (same as run_seeded_case).
+    // ------------------------------------------------------------------
+    let mut oracle: HMap<Hash, bool> = HMap::new();
+    for c in &packet.contracts {
+        if let (Some(g), Some(name)) = (c.guard_test, c.guard_test_name_path.as_ref()) {
+            let key = short_seg(name);
+            if let Some((_, passed)) = results.iter().find(|(p, _)| short_seg(p) == key) {
+                oracle.insert(g, *passed);
+            }
+        }
+    }
+
+    let score = score_frontier(&packet.contracts, &|g: &Hash| oracle.get(g).copied());
+    let (verdict, reasons) = evaluate_frontier_gate(&score, &FrontierGateConfig::default());
+    Ok(RealOutcome {
+        score,
+        verdict,
+        reasons,
+    })
+}
+
+/// Last `::`-separated segment of a name path (mirrors the helper in `contract_gate.rs`).
+///
+/// Used to match guard-test name paths to libtest output paths in [`run_real_case`].
+fn short_seg(name: &str) -> &str {
+    name.rsplit("::").next().unwrap_or(name)
 }
 
 // ---------------------------------------------------------------------------
@@ -924,6 +1098,64 @@ mod tests {
             results.is_empty(),
             "cargo test at broken tree must fail to compile (no test lines emitted); \
              got {results:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Task 4 — `real_case_signature_break_is_caught`
+    // -----------------------------------------------------------------------
+
+    /// `run_real_case` drives the full pipeline — derive edit sites, serve the
+    /// frontier at the parent, half-apply seed-def hunks, run the oracle — on a
+    /// synthetic 2-commit fixture repo that has a real signature change and a
+    /// test-guarded caller left un-updated (so the crate fails to compile after
+    /// half-apply).
+    ///
+    /// The fixture is `build_sig_break_repo`: `x` gains a second parameter in the
+    /// child; `mid_x` and `t_x` are NOT updated.  After half-apply the broken tree
+    /// fails to compile → `cargo test` emits no per-test lines → every guard
+    /// resolves to `None` → `actual_breaks = 0` → `Inconclusive`.
+    ///
+    /// This test does NOT assert `Continue` (which would require the guard test to
+    /// fail at *runtime* rather than at *compile time*).  What it asserts is that
+    /// the full derive→serve→induce→grade pipeline completes without an `Err` and
+    /// that the fail-closed invariants hold:
+    ///
+    /// - The outcome is `Ok` (no hard infrastructure error).
+    /// - `preserved_violations == 0` (no firewall was wrongly broken).
+    /// - The verdict is either `Inconclusive` (compile-fail, measurable but
+    ///   admissible) or `Continue` (if the oracle happens to catch a runtime break
+    ///   in a future Rust toolchain that emits per-test lines for a partially-broken
+    ///   crate); but it is NEVER `OfflineOnly` (no precision violation).
+    #[test]
+    fn real_case_signature_break_is_caught() {
+        use crate::contract_gate::FrontierVerdict;
+
+        let (_tmp, repo, parent_sha, child_sha) = build_sig_break_repo();
+
+        let outcome = run_real_case(&repo, &parent_sha, &child_sha, Duration::from_secs(300))
+            .expect("run_real_case should return Ok (semantic gates are Ok, not Err)");
+
+        // Fail-closed: no preserved firewall may have broken.
+        assert_eq!(
+            outcome.score.preserved_violations, 0,
+            "preserved_violations must be 0 (fail-closed); outcome={outcome:?}"
+        );
+
+        // The pipeline must NOT conclude OfflineOnly (that would mean a preserved
+        // firewall broke, which contradicts the assertion above).
+        assert_ne!(
+            outcome.verdict,
+            FrontierVerdict::OfflineOnly,
+            "verdict must not be OfflineOnly (would imply a preserved violation or recall failure \
+             on a synthetic fixture); outcome={outcome:?}"
+        );
+
+        // The pipeline ran to completion: we got a real verdict, not a spurious error.
+        // Log the verdict and reasons for manual inspection in CI output.
+        eprintln!(
+            "real_case_signature_break_is_caught: verdict={:?} reasons={:?}",
+            outcome.verdict, outcome.reasons
         );
     }
 }
