@@ -11,6 +11,7 @@ pub mod edit_stage;
 pub mod gate;
 pub mod gate_p6;
 pub mod ground_truth;
+pub mod impact;
 pub mod longitudinal;
 pub mod metrics;
 pub mod replay;

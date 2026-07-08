@@ -1,0 +1,290 @@
+//! Model-free IMPACT axis: blast-radius frontier arms and the name-grep caller
+//! baseline.
+//!
+//! This module is the IMPACT counterpart of `baseline.rs` for the LOCATE axis.
+//! It provides:
+//!
+//! * [`namegrep_caller_files`] — the name-grep caller baseline: for each seed
+//!   symbol's short name, `git grep -l -F -e <name> <parent> -- '*.rs'` and take
+//!   the files that contain it, minus the seed files.  This is the textual
+//!   analogue of "who calls X" that the codedb blast-radius frontier is measured
+//!   against.
+//!
+//! All functions use the same no-checkout tree-grep discipline as `baseline.rs`:
+//! only git object-database reads, no worktree checkout.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::process::Command;
+
+use crate::replay::BenchError;
+
+// ---------------------------------------------------------------------------
+// Internal git helper (mirrors baseline.rs::git_run)
+// ---------------------------------------------------------------------------
+
+/// Run `git -C <repo> <args>` and return `(stdout, exit_success)`.
+///
+/// `git grep` exits 1 on "no matches" — that is NOT an error from the caller's
+/// perspective.  This helper returns both the raw output and a success flag,
+/// letting callers decide.
+fn git_run(repo: &Path, args: &[&str]) -> Result<(String, bool), BenchError> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .map_err(BenchError::Io)?;
+
+    let stdout = String::from_utf8(output.stdout).map_err(BenchError::Utf8)?;
+    Ok((stdout, output.status.success()))
+}
+
+// ---------------------------------------------------------------------------
+// Public: namegrep_caller_files (name-grep caller baseline)
+// ---------------------------------------------------------------------------
+
+/// Name-grep caller baseline: the textual analogue of "who calls X".
+///
+/// For each seed symbol's short name (the last `::` segment of a `name_path`,
+/// or the full name if no `::` is present), runs:
+///
+/// ```text
+/// git grep -l -F -e <name> <parent> -- '*.rs'
+/// ```
+///
+/// and collects the files that contain the name.  Files in `seed_files` are
+/// excluded so that the seed's own definition file does not appear in the result
+/// (the seed is the origin; the result is the cross-file ripple).
+///
+/// The result is deduplicated in first-seen order (name iteration order, then
+/// git grep output order within each name).
+///
+/// ## No-checkout discipline
+///
+/// Like `baseline.rs`, this function never checks out a worktree.  All content
+/// is read from the git object database at `parent`.
+///
+/// # Errors
+///
+/// Returns [`BenchError`] for git subprocess or UTF-8 failures.
+pub fn namegrep_caller_files(
+    repo: &Path,
+    parent: &str,
+    seed_short_names: &[String],
+    seed_files: &BTreeSet<String>,
+) -> Result<Vec<String>, BenchError> {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut out: Vec<String> = Vec::new();
+
+    for name in seed_short_names {
+        // -l: print only file names (files-with-matches).
+        // -F: literal (no regex) match.
+        // --no-color: suppress ANSI codes.
+        // -e <name>: the search term.
+        // <parent>: the tree-ish to search in (no worktree checkout).
+        // -- '*.rs': restrict to Rust source files.
+        let (stdout, ok) = git_run(
+            repo,
+            &[
+                "grep",
+                "-l",
+                "-F",
+                "--no-color",
+                "-e",
+                name,
+                parent,
+                "--",
+                "*.rs",
+            ],
+        )?;
+
+        if !ok || stdout.trim().is_empty() {
+            // No matches for this name — not an error.
+            continue;
+        }
+
+        // Output format when grepping a tree revision:
+        //   <parent>:src/a.rs
+        // Strip the leading "<parent>:" prefix (exactly as baseline.rs:133 does).
+        for raw_line in stdout.lines() {
+            let file = raw_line
+                .split_once(':')
+                .map(|p| p.1)
+                .unwrap_or(raw_line)
+                .trim();
+
+            if file.is_empty() {
+                continue;
+            }
+            let file = file.to_owned();
+
+            // Exclude seed files (the origin of the change).
+            if seed_files.contains(&file) {
+                continue;
+            }
+
+            // Deduplicate in first-seen order.
+            if seen.insert(file.clone()) {
+                out.push(file);
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command as Cmd;
+
+    fn make_repo() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().to_path_buf();
+        let run = |args: &[&str]| {
+            assert!(
+                Cmd::new("git")
+                    .arg("-C")
+                    .arg(&path)
+                    .args(args)
+                    .status()
+                    .expect("git")
+                    .success(),
+                "git {args:?} failed"
+            );
+        };
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test"]);
+        (dir, path)
+    }
+
+    fn write_commit(repo: &Path, files: &[(&str, &str)], message: &str) -> String {
+        for (name, content) in files {
+            if let Some(parent) = std::path::Path::new(name).parent() {
+                std::fs::create_dir_all(repo.join(parent)).expect("mkdir");
+            }
+            std::fs::write(repo.join(name), content).expect("write");
+        }
+        let out = |args: &[&str]| {
+            Cmd::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(args)
+                .output()
+                .expect("git")
+        };
+        assert!(out(&["add", "."]).status.success());
+        let commit = out(&["commit", "-m", message]);
+        assert!(
+            commit.status.success(),
+            "commit failed: {}",
+            String::from_utf8_lossy(&commit.stderr)
+        );
+        let sha = out(&["rev-parse", "HEAD"]);
+        String::from_utf8(sha.stdout)
+            .expect("utf8")
+            .trim()
+            .to_owned()
+    }
+
+    /// Build the canonical three-file repo used by the unit tests.
+    ///
+    /// Returns `(TempDir, repo_path, parent_sha)`.
+    fn setup_repo() -> (tempfile::TempDir, std::path::PathBuf, String) {
+        let (dir, repo) = make_repo();
+
+        let parent_sha = write_commit(
+            &repo,
+            &[
+                (
+                    "src/b.rs",
+                    "/// The target function.\npub fn target() -> bool { true }\n",
+                ),
+                (
+                    "src/a.rs",
+                    "/// Calls target.\npub fn caller() -> bool { target() }\n",
+                ),
+                (
+                    "src/c.rs",
+                    "/// Completely unrelated.\npub fn unrelated() -> u32 { 42 }\n",
+                ),
+            ],
+            "add target, caller, and unrelated",
+        );
+
+        // Child commit: change the seed symbol.
+        write_commit(
+            &repo,
+            &[(
+                "src/b.rs",
+                "/// The target function (updated).\npub fn target() -> bool { false }\n",
+            )],
+            "change target",
+        );
+
+        (dir, repo, parent_sha)
+    }
+
+    #[test]
+    fn namegrep_finds_caller_excludes_seed() {
+        let (_dir, repo, parent_sha) = setup_repo();
+
+        let names = vec!["target".to_owned()];
+        let seed_files: BTreeSet<String> = ["src/b.rs".to_owned()].into_iter().collect();
+
+        let result =
+            namegrep_caller_files(&repo, &parent_sha, &names, &seed_files).expect("must not error");
+
+        assert!(
+            result.contains(&"src/a.rs".to_owned()),
+            "src/a.rs must appear (calls target); got: {result:?}"
+        );
+        assert!(
+            !result.contains(&"src/b.rs".to_owned()),
+            "src/b.rs (seed) must not appear; got: {result:?}"
+        );
+        assert!(
+            !result.contains(&"src/c.rs".to_owned()),
+            "src/c.rs must not appear (no reference to target); got: {result:?}"
+        );
+    }
+
+    #[test]
+    fn namegrep_empty_on_no_match() {
+        let (_dir, repo, parent_sha) = setup_repo();
+
+        let names = vec!["xyzzy_no_such_name_in_any_file".to_owned()];
+        let seed_files: BTreeSet<String> = ["src/b.rs".to_owned()].into_iter().collect();
+
+        let result = namegrep_caller_files(&repo, &parent_sha, &names, &seed_files)
+            .expect("must not error on empty");
+
+        assert!(result.is_empty(), "expected empty; got: {result:?}");
+    }
+
+    #[test]
+    fn namegrep_deduplicates_across_names() {
+        let (_dir, repo, parent_sha) = setup_repo();
+
+        // Both "target" and "caller" appear in src/a.rs.
+        // "target" also appears in src/b.rs (seed → excluded).
+        let names = vec!["target".to_owned(), "caller".to_owned()];
+        let seed_files: BTreeSet<String> = ["src/b.rs".to_owned()].into_iter().collect();
+
+        let result =
+            namegrep_caller_files(&repo, &parent_sha, &names, &seed_files).expect("must not error");
+
+        // src/a.rs must appear exactly once (not twice).
+        let count_a = result.iter().filter(|f| f.as_str() == "src/a.rs").count();
+        assert_eq!(
+            count_a, 1,
+            "src/a.rs must appear exactly once; got: {result:?}"
+        );
+    }
+}
