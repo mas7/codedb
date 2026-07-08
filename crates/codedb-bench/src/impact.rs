@@ -9,15 +9,30 @@
 //!   the files that contain it, minus the seed files.  This is the textual
 //!   analogue of "who calls X" that the codedb blast-radius frontier is measured
 //!   against.
+//! * [`impact_frontier`] — the codedb IMPACT arm: resolves changed symbols to
+//!   seed hashes from the parent snapshot's graph, then calls the
+//!   `codedb_context::frontier::frontier` function directly (NOT via
+//!   `context_for_task`, which text-seeds).  Takes an explicit `depth` lever so
+//!   Task 5 can ablate depth 0 / 1 / 2 / 3 without an env-var override.
+//! * [`seed_files_of`] — the parent-side files of the seed symbols, used to
+//!   build the `seed_files` exclusion set for both the frontier prediction and
+//!   the ripple ground truth.
 //!
-//! All functions use the same no-checkout tree-grep discipline as `baseline.rs`:
-//! only git object-database reads, no worktree checkout.
+//! All git functions use the same no-checkout tree-grep discipline as
+//! `baseline.rs`: only git object-database reads, no worktree checkout.
 
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 
+use codedb_context::frontier::{frontier, Frontier, FRONTIER_MAX_ITEMS};
+use codedb_context::packet::{SeedSource, SeedTrace};
+use codedb_query::query::resolve_symbol_ref;
+use codedb_query::result::SymbolRef;
+use codedb_resolve::Confidence;
+
 use crate::replay::BenchError;
+use crate::snapshot::ParentSnapshot;
 
 // ---------------------------------------------------------------------------
 // Internal git helper (mirrors baseline.rs::git_run)
@@ -132,6 +147,98 @@ pub fn namegrep_caller_files(
     }
 
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Public: impact_frontier (Task 4)
+// ---------------------------------------------------------------------------
+
+/// Build a blast-radius frontier seeded from the oracle's changed symbols.
+///
+/// Resolves each `gt_symbol` name-path to one or more symbol hashes in the
+/// parent snapshot's graph, constructs [`SeedTrace`] entries with
+/// [`SeedSource::Explicit`] and strength `1.0`, then calls
+/// [`codedb_context::frontier::frontier`] **directly** — NOT via
+/// `context_for_task`, which text-seeds from the task description.  The direct
+/// call is the honest, non-circular seeding: seeds = the symbols the commit
+/// changed, not words the task description contains.
+///
+/// `depth` is an explicit code lever (not an env-var override) so the Task 5
+/// attribution ablation can compare depth 0 / 1 / 2 / 3 without changing the
+/// `FRONTIER_MAX_DEPTH` constant.
+///
+/// `floor` defaults to [`Confidence::Probable`] in callers (the production
+/// `TaskRequest` default), but accepting it as a parameter lets Task 5b ablate
+/// the confidence floor independently.
+///
+/// Symbols that cannot be resolved in the parent snapshot (e.g. pure additions
+/// that didn't exist at the parent) contribute no seeds — this is correct: a
+/// brand-new symbol has no prior callers, so it has no blast.
+#[must_use]
+pub fn impact_frontier(
+    snap: &ParentSnapshot,
+    gt_symbols: &BTreeSet<String>,
+    depth: u32,
+    floor: Confidence,
+) -> Frontier {
+    let ix = &snap.ix;
+    let mut seeds: Vec<SeedTrace> = Vec::new();
+
+    for name in gt_symbols {
+        for id in resolve_symbol_ref(ix, &SymbolRef::NamePath(name.clone())) {
+            let name_path = ix
+                .symbols
+                .get(&id)
+                .map(|s| s.name_path.clone())
+                .unwrap_or_else(|| name.clone());
+            seeds.push(SeedTrace {
+                symbol: id,
+                name_path,
+                source: SeedSource::Explicit,
+                strength: 1.0,
+            });
+        }
+    }
+
+    frontier(ix, &seeds, depth, FRONTIER_MAX_ITEMS, floor)
+}
+
+// ---------------------------------------------------------------------------
+// Public: seed_files_of (Task 4)
+// ---------------------------------------------------------------------------
+
+/// Return the parent-side file paths of the seed symbols.
+///
+/// For each name in `gt_symbols`, resolves it to symbol hashes in the parent
+/// snapshot, then looks up each symbol's enclosing file to get the
+/// repo-relative path.  These paths form the `seed_files` exclusion set used
+/// by both:
+///
+/// * [`crate::metrics::frontier_files`] — to strip the seed's own file from the
+///   frontier *prediction* (avoid crediting trivial intra-file results), and
+/// * [`crate::metrics::ripple_files`] — to strip the seed's own file from the
+///   *ground truth* (the observed ripple is `gt_files \ seed_files`).
+///
+/// Symbols that fail to resolve contribute nothing (silently skipped), which is
+/// the right behaviour for pure additions that didn't exist at the parent.
+#[must_use]
+pub fn seed_files_of(snap: &ParentSnapshot, gt_symbols: &BTreeSet<String>) -> BTreeSet<String> {
+    let ix = &snap.ix;
+    let mut files: BTreeSet<String> = BTreeSet::new();
+
+    for name in gt_symbols {
+        for id in resolve_symbol_ref(ix, &SymbolRef::NamePath(name.clone())) {
+            if let Some(sym_fact) = ix.symbols.get(&id) {
+                if let Some(file_fact) = ix.files.get(&sym_fact.file) {
+                    if !file_fact.path.is_empty() {
+                        files.insert(file_fact.path.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    files
 }
 
 // ---------------------------------------------------------------------------

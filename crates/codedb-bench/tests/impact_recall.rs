@@ -1,4 +1,5 @@
-//! TDD fixtures for the IMPACT axis: name-grep caller baseline (Task 3).
+//! TDD fixtures for the IMPACT axis: name-grep caller baseline (Task 3) and
+//! the codedb IMPACT arm (Task 4).
 //!
 //! ## What this tests (Task 3)
 //!
@@ -10,15 +11,26 @@
 //!   name, with the seed's own file (`src/b.rs`) excluded.
 //! * `src/c.rs` must NOT appear (it has no textual reference to `target`).
 //!
-//! This is the honest grep caller-finder the blast-recall claim is measured
-//! against: `git grep -l -F -e <short_name> <parent> -- '*.rs'` with seed files
-//! removed, no-checkout, exactly as the LOCATE baselines do it.
+//! ## What this tests (Task 4)
+//!
+//! * The same two-file fixture (`src/a.rs::caller` calls `src/b.rs::target`),
+//!   built into a full [`ParentSnapshot`] so the reference graph is available.
+//! * [`impact_frontier`] seeded from `"target"` (the changed symbol) at depth 2
+//!   must return an upstream frontier that includes `src/a.rs` (the caller's
+//!   file) and does NOT include `src/b.rs` (the seed file, excluded from
+//!   both prediction and ground truth by [`seed_files_of`]).
+//! * This is the "graph beats grep where grep can't" positive case — a direct
+//!   evidence that the blast-radius graph earns `depth1 > depth0`.
 
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command as Cmd;
 
-use codedb_bench::impact::namegrep_caller_files;
+use codedb_bench::impact::{impact_frontier, namegrep_caller_files, seed_files_of};
+use codedb_bench::metrics::frontier_files;
+use codedb_bench::snapshot::build_parent_snapshot;
+use codedb_context::frontier::FrontierDirection;
+use codedb_resolve::Confidence;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -209,4 +221,119 @@ fn namegrep_caller_files_multiple_names_union() {
     let mut deduped = result.clone();
     deduped.dedup();
     assert_eq!(result, deduped, "result must not contain duplicate paths");
+}
+
+// ---------------------------------------------------------------------------
+// Task 4: impact_frontier — seed from changed symbols, walk the graph
+// ---------------------------------------------------------------------------
+
+/// Build the two-file repo for the IMPACT arm test.
+///
+/// Layout:
+///   - `src/b.rs` — defines `pub fn target()` (the "changed" seed symbol).
+///   - `src/a.rs` — imports and calls `target()` (the expected upstream caller).
+///   - `src/lib.rs` — declares both modules so the crate compiles and the
+///     resolver can trace the cross-file `Calls` edge.
+///
+/// Parent commit has all three files.  Child commit modifies `src/b.rs`.
+/// The [`ParentSnapshot`] is built from the PARENT SHA so the graph reflects
+/// the state of the codebase before the change.
+fn setup_impact_repo() -> (tempfile::TempDir, std::path::PathBuf, String) {
+    let (dir, repo) = make_repo();
+
+    // Parent: three files.
+    // src/a.rs explicitly imports the symbol from src/b.rs using `use crate::b::target;`
+    // so the extractor / resolver can wire a cross-file Calls edge.
+    let parent_sha = write_commit(
+        &repo,
+        &[
+            ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+            ("src/b.rs", "/// The target function.\npub fn target() {}\n"),
+            (
+                "src/a.rs",
+                "use crate::b::target;\n/// Calls target.\npub fn caller() { target(); }\n",
+            ),
+        ],
+        "add target and caller",
+    );
+
+    // Child commit: touch src/b.rs (change the seed symbol).
+    write_commit(
+        &repo,
+        &[(
+            "src/b.rs",
+            "/// The target function (updated).\npub fn target() { let _ = 1; }\n",
+        )],
+        "change target",
+    );
+
+    (dir, repo, parent_sha)
+}
+
+/// The codedb IMPACT arm must:
+///
+/// * Resolve `"target"` to a seed symbol from the parent snapshot.
+/// * Walk the UPSTREAM frontier (inbound `Calls` edges) from `target`.
+/// * Return `src/a.rs` (where `caller` lives) in the upstream frontier files.
+/// * NOT return `src/b.rs` (the seed file — excluded by [`seed_files_of`]).
+///
+/// This is the "graph beats grep" positive case: the structural `Calls` edge
+/// lets codedb find the cross-file caller without relying on text matching.
+#[test]
+fn impact_frontier_upstream_finds_caller_excludes_seed_file() {
+    let (_dir, repo, parent_sha) = setup_impact_repo();
+
+    // Build the parent snapshot (extract → resolve → index).
+    let snap = build_parent_snapshot(&repo, &parent_sha)
+        .expect("build_parent_snapshot must succeed on the fixture");
+
+    // The oracle says `target` was the changed symbol.
+    let gt_symbols: BTreeSet<String> = ["target".to_owned()].into_iter().collect();
+
+    // Derive seed files (src/b.rs, where `target` lives).
+    let sf = seed_files_of(&snap, &gt_symbols);
+    assert!(
+        sf.contains("src/b.rs"),
+        "seed_files_of must include src/b.rs (where target is defined); got: {sf:?}"
+    );
+
+    // Walk the frontier at depth 2 (the production default) with a Probable floor.
+    let front = impact_frontier(&snap, &gt_symbols, 2, Confidence::Probable);
+
+    // Extract upstream files, excluding the seed file.
+    let up_files = frontier_files(&front.items, Some(FrontierDirection::Upstream), &sf);
+
+    assert!(
+        up_files.contains(&"src/a.rs".to_owned()),
+        "upstream frontier must include src/a.rs (caller of target); got: {up_files:?}"
+    );
+    assert!(
+        !up_files.contains(&"src/b.rs".to_owned()),
+        "src/b.rs (seed file) must NOT appear in upstream frontier files; got: {up_files:?}"
+    );
+}
+
+/// At depth 0 (no hops from seeds), the upstream frontier is empty because
+/// seeds are never emitted as their own frontier items and depth 0 means "do
+/// not traverse any edges."  This is the LOCATE-B1 rematch: if depth 0 already
+/// yields the same recall as depth 2, the graph is idle.  Here depth 0 must
+/// produce an empty upstream set, confirming the code lever works.
+#[test]
+fn impact_frontier_depth0_upstream_is_empty() {
+    let (_dir, repo, parent_sha) = setup_impact_repo();
+
+    let snap =
+        build_parent_snapshot(&repo, &parent_sha).expect("build_parent_snapshot must succeed");
+
+    let gt_symbols: BTreeSet<String> = ["target".to_owned()].into_iter().collect();
+    let sf = seed_files_of(&snap, &gt_symbols);
+
+    // depth = 0: no hops → no upstream items (seeds are never emitted).
+    let front = impact_frontier(&snap, &gt_symbols, 0, Confidence::Probable);
+    let up_files = frontier_files(&front.items, Some(FrontierDirection::Upstream), &sf);
+
+    assert!(
+        up_files.is_empty(),
+        "depth 0 must yield an empty upstream frontier; got: {up_files:?}"
+    );
 }
