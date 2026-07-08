@@ -2,8 +2,9 @@
 //! commits via half-apply isolation (Option A).
 //!
 //! This module is built incrementally (Tasks 1–6 in the implementation plan).
-//! Tasks 1–2 are implemented; Tasks 3–6 stubs will follow in subsequent commits.
+//! Tasks 1–3 are implemented; Tasks 4–6 stubs will follow in subsequent commits.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 
@@ -24,7 +25,7 @@ use crate::snapshot::ParentSnapshot;
 /// Variant-for-variant identical: `contracts::ChangeKind` is a documented plain
 /// copy of `SymbolChangeKind`. Translation is total and infallible; the exhaustive
 /// `match` (no wildcard) is the compile-time proof.
-// Tasks 3+ will call this; allow dead_code until then.
+// Tasks 4+ will call this from non-test code; allow dead_code until then.
 #[allow(dead_code)]
 pub(crate) fn to_change_kind(k: &SymbolChangeKind) -> ChangeKind {
     match k {
@@ -44,9 +45,9 @@ pub(crate) fn to_change_kind(k: &SymbolChangeKind) -> ChangeKind {
 ///
 /// Returns [`BenchError::Git`] when the process exits non-zero, and
 /// [`BenchError::Utf8`] when stdout is not valid UTF-8.
-// Tasks 3+ will call this via proposed_change_for_commit; allow dead_code until then.
+// Tasks 4+ will call this from non-test code; allow dead_code until then.
 #[allow(dead_code)]
-fn git_str(repo: &Path, args: &[&str]) -> Result<String, BenchError> {
+pub(crate) fn git_str(repo: &Path, args: &[&str]) -> Result<String, BenchError> {
     let output = Command::new("git")
         .arg("-C")
         .arg(repo)
@@ -71,7 +72,7 @@ fn git_str(repo: &Path, args: &[&str]) -> Result<String, BenchError> {
 /// # Errors
 ///
 /// Returns [`BenchError`] on git subprocess failure or UTF-8 decode errors.
-// Tasks 3+ will call this; allow dead_code until then.
+// Tasks 4+ will call this from non-test code; allow dead_code until then.
 #[allow(dead_code)]
 pub(crate) fn proposed_change_for_commit(
     repo: &Path,
@@ -112,12 +113,392 @@ pub(crate) fn proposed_change_for_commit(
 }
 
 // ---------------------------------------------------------------------------
+// Internal byte-range helpers (ported from codedb-bench/src/ground_truth.rs)
+// ---------------------------------------------------------------------------
+
+/// Build a line-to-byte-offset table for `content`.
+///
+/// `line_starts[i]` is the byte offset of 1-based line `i+1`. Always contains
+/// at least one entry (`0` for the start of the first line).
+// Used in filter_seed_def_diff (Tasks 3+); allow dead_code while Tasks 4+ are pending.
+#[allow(dead_code)]
+fn build_line_starts(content: &[u8]) -> Vec<u32> {
+    let mut starts = vec![0u32];
+    for (i, &b) in content.iter().enumerate() {
+        if b == b'\n' {
+            starts.push((i + 1) as u32);
+        }
+    }
+    starts
+}
+
+/// Return the byte offset of 1-based line `line`, or `None` when out of range.
+#[allow(dead_code)]
+fn line_to_byte(line_starts: &[u32], line: u32) -> Option<u32> {
+    if line_starts.is_empty() {
+        return None;
+    }
+    let idx = (line as usize).saturating_sub(1);
+    if idx >= line_starts.len() {
+        return None;
+    }
+    Some(line_starts[idx])
+}
+
+// ---------------------------------------------------------------------------
+// Task 3 — seed-def hunk split + broken-tree materialisation
+// ---------------------------------------------------------------------------
+
+/// The parent-side byte spans `[start, end)` of each seed symbol's full
+/// definition, grouped by repo-relative file path.
+///
+/// Spans are looked up from [`ParentSnapshot::ix`]'s `ranges_by_file` table,
+/// which records the exclusive byte span of each symbol's full definition.
+/// Only seed symbols that appear in the parent index are included; any seed
+/// whose hash is not found in `snap.ix.symbols` is silently skipped (e.g.
+/// newly-added symbols have no parent-side range).
+// Tasks 4+ will call this from non-test code; allow dead_code until then.
+#[allow(dead_code)]
+pub(crate) fn seed_def_spans(
+    snap: &ParentSnapshot,
+    seeds: &[SymbolChange],
+) -> HashMap<String, Vec<(u32, u32)>> {
+    let mut spans: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
+    for sc in seeds {
+        let Some(sym) = snap.ix.symbols.get(&sc.symbol) else {
+            continue;
+        };
+        let Some(file) = snap.ix.files.get(&sym.file) else {
+            continue;
+        };
+        if let Some(ranges) = snap.ix.ranges_by_file.get(&sym.file) {
+            for re in ranges {
+                if re.symbol == sc.symbol {
+                    spans
+                        .entry(file.path.clone())
+                        .or_default()
+                        .push((re.start, re.end));
+                }
+            }
+        }
+    }
+    spans
+}
+
+/// Keep only the hunks that overlap a seed def span (the interface change),
+/// dropping caller/test hunks.
+///
+/// Returns a filtered unified-diff string that `git apply --unidiff-zero`
+/// reapplies at recorded offsets. The filter is conservative:
+///
+/// - Pure-addition hunks (`old_count == 0`) are always excluded: they have no
+///   parent-side anchor, so they cannot be attributed to a parent-side symbol
+///   span (and they are most often new callers/tests).
+/// - A hunk is kept iff its old-side byte span overlaps the seed span:
+///   `seed_start < hunk_end && seed_end > hunk_start` (the half-open interval
+///   test used in `mechanical.rs`).
+///
+/// The returned patch re-emits the original `diff --git`/`---`/`+++` file
+/// headers plus only the kept `@@` hunk blocks verbatim from the original text,
+/// so all byte offsets are preserved for `--unidiff-zero`.
+///
+/// Files with no kept hunks are omitted from the output entirely.
+// Tasks 4+ will call this from non-test code; allow dead_code until then.
+#[allow(dead_code)]
+pub(crate) fn filter_seed_def_diff(
+    diff_text: &str,
+    snap: &ParentSnapshot,
+    spans: &HashMap<String, Vec<(u32, u32)>>,
+) -> String {
+    // Split the diff text into per-file blocks delimited by "diff --git " lines.
+    let mut blocks: Vec<Vec<&str>> = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    for line in diff_text.lines() {
+        if line.starts_with("diff --git ") && !current.is_empty() {
+            blocks.push(current.take_vec());
+            current = vec![line];
+        } else {
+            current.push(line);
+        }
+    }
+    if !current.is_empty() {
+        blocks.push(current);
+    }
+
+    let mut out = String::new();
+
+    for block in blocks {
+        // Determine the repo-relative file path.
+        // Prefer `+++ b/<path>` (modified/added file); fall back to `--- a/<path>`
+        // for deleted files whose `+++ /dev/null` has no path component.
+        let file_path_opt = block
+            .iter()
+            .find_map(|l| l.strip_prefix("+++ b/"))
+            .or_else(|| block.iter().find_map(|l| l.strip_prefix("--- a/")));
+        let file_path = match file_path_opt {
+            Some(p) => p.to_owned(),
+            None => continue, // Cannot determine path; skip block.
+        };
+
+        // If this file has no seed spans, skip it entirely.
+        let file_spans = match spans.get(&file_path) {
+            Some(s) if !s.is_empty() => s,
+            _ => continue,
+        };
+
+        // Get parent bytes for this file to build the line-start table.
+        // We fetch via the snapshot's object store (blob hash → bytes).
+        let parent_bytes: Vec<u8> = match snap.ix.path_to_file.get(&file_path) {
+            Some(&fid) => match snap.ix.files.get(&fid) {
+                Some(ff) => snap.os.get(ff.blob).unwrap_or_default(),
+                None => Vec::new(),
+            },
+            None => Vec::new(),
+        };
+        let line_starts = build_line_starts(&parent_bytes);
+
+        // Separate the file header lines (before the first `@@`) from hunk
+        // blocks. Each hunk block starts at a `@@` line.
+        let first_hunk_idx = block.iter().position(|l| l.starts_with("@@"));
+        let (header_lines, hunk_area) = match first_hunk_idx {
+            Some(i) => (&block[..i], &block[i..]),
+            None => {
+                // No hunks (e.g. a rename-only): skip.
+                continue;
+            }
+        };
+
+        // Split hunk_area into individual hunk blocks: each starts at "@@".
+        let hunk_blocks = split_hunk_blocks(hunk_area);
+
+        // Filter hunk blocks: keep those whose old-side byte span overlaps a
+        // seed def span.
+        let kept_hunks: Vec<&[&str]> = hunk_blocks
+            .iter()
+            .filter(|hb| hunk_overlaps_seed_spans(hb, &line_starts, file_spans))
+            .copied()
+            .collect();
+
+        if kept_hunks.is_empty() {
+            continue;
+        }
+
+        // Emit the file header.
+        for line in header_lines {
+            out.push_str(line);
+            out.push('\n');
+        }
+        // Emit the kept hunk blocks.
+        for hb in kept_hunks {
+            for line in hb {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+
+    out
+}
+
+/// Split a slice of lines (starting at a `@@` line) into individual hunk blocks,
+/// where each block starts at a `@@` line and runs until the next `@@` or end.
+#[allow(dead_code)]
+fn split_hunk_blocks<'a>(lines: &'a [&'a str]) -> Vec<&'a [&'a str]> {
+    let mut blocks: Vec<&'a [&'a str]> = Vec::new();
+    let mut start = 0usize;
+    for i in 1..lines.len() {
+        if lines[i].starts_with("@@") {
+            blocks.push(&lines[start..i]);
+            start = i;
+        }
+    }
+    if start < lines.len() {
+        blocks.push(&lines[start..]);
+    }
+    blocks
+}
+
+/// Parse the `@@ -old_start[,old_count] ... @@` header from the first line of a
+/// hunk block and check whether the hunk's old-side byte span overlaps any seed
+/// def span.
+///
+/// A pure-addition hunk (`old_count == 0`) never overlaps (no parent bytes).
+/// Returns `false` for any hunk whose line range cannot be mapped to bytes.
+#[allow(dead_code)]
+fn hunk_overlaps_seed_spans(
+    hunk_block: &[&str],
+    line_starts: &[u32],
+    seed_spans: &[(u32, u32)],
+) -> bool {
+    let header = match hunk_block.first() {
+        Some(l) if l.starts_with("@@") => l,
+        _ => return false,
+    };
+
+    let (old_start, old_count) = parse_old_range(header);
+    if old_count == 0 {
+        // Pure addition: no parent bytes to overlap.
+        return false;
+    }
+
+    // Compute the old-side byte span [span_start, span_end).
+    // old_start is 1-based; old_count lines are removed starting at old_start.
+    let span_start = match line_to_byte(line_starts, old_start) {
+        Some(b) => b,
+        None => return false,
+    };
+    // The end is the start of the line *after* the last removed line.
+    // If that line is out of range, clamp to the parent file length.
+    let span_end =
+        line_to_byte(line_starts, old_start + old_count).unwrap_or_else(|| parent_len(line_starts));
+
+    if span_start >= span_end {
+        return false;
+    }
+
+    // Test overlap with each seed span: seed.start < hunk_end && seed.end > hunk_start.
+    seed_spans
+        .iter()
+        .any(|&(seed_start, seed_end)| seed_start < span_end && seed_end > span_start)
+}
+
+/// Parse `@@ -a[,b] +c[,d] @@ ...` and return `(a, b)` (old start, old count).
+///
+/// When `,b` is absent, `b` defaults to 1 (git convention for single-line hunks).
+#[allow(dead_code)]
+fn parse_old_range(header: &str) -> (u32, u32) {
+    // Find the segment after " -".
+    let after_minus = match header.find(" -") {
+        Some(pos) => &header[pos + 2..],
+        None => return (0, 0),
+    };
+    // End at " +".
+    let end = match after_minus.find(" +") {
+        Some(pos) => pos,
+        None => return (0, 0),
+    };
+    let range = &after_minus[..end]; // e.g. "5,3" or "5" or "0,0"
+
+    if let Some(comma) = range.find(',') {
+        let a: u32 = range[..comma].trim().parse().unwrap_or(0);
+        let b: u32 = range[comma + 1..].trim().parse().unwrap_or(0);
+        (a, b)
+    } else {
+        let a: u32 = range.trim().parse().unwrap_or(0);
+        (a, 1)
+    }
+}
+
+/// Return the byte length of the parent file from its line-start table.
+///
+/// Used to clamp the end byte of the last hunk when `line_to_byte` returns
+/// `None` (i.e. the hunk runs to the end of the file).
+#[allow(dead_code)]
+fn parent_len(line_starts: &[u32]) -> u32 {
+    line_starts.last().copied().unwrap_or(0)
+}
+
+/// Extension trait to take a `Vec<T>` out of a `Vec<T>` by swapping with an
+/// empty vec (used by the block-splitting loop above).
+// Used only in filter_seed_def_diff (Task 3+); allow dead_code while Tasks 4+ are pending.
+#[allow(dead_code)]
+trait TakeVec<T> {
+    fn take_vec(&mut self) -> Vec<T>;
+}
+
+impl<T> TakeVec<T> for Vec<T> {
+    fn take_vec(&mut self) -> Vec<T> {
+        std::mem::take(self)
+    }
+}
+
+/// Materialise the broken tree: check out `parent_sha` into a scratch git
+/// worktree, apply the filtered seed-def diff, and return the scratch path.
+///
+/// The `filtered_diff` must be a valid unified-diff patch produced by
+/// [`filter_seed_def_diff`]. It is written to a temporary file inside the
+/// scratch worktree and applied with `git apply --unidiff-zero`. On apply
+/// failure the error propagates as [`BenchError::Git`]; the caller treats this
+/// as Inconclusive (the patch split leaked or the hunk no longer applies).
+///
+/// The returned [`tempfile::TempDir`] must be kept alive for the duration of
+/// any operation on `scratch_path`. Dropping it removes the worktree directory
+/// and the git worktree registration.
+///
+/// # Errors
+///
+/// Returns [`BenchError::Io`] for file-system errors and [`BenchError::Git`]
+/// for git subprocess failures (including patch-apply failure).
+// Tasks 4+ will call this from non-test code; allow dead_code until then.
+#[allow(dead_code)]
+pub(crate) fn build_broken_tree(
+    repo: &Path,
+    parent_sha: &str,
+    filtered_diff: &str,
+) -> Result<(tempfile::TempDir, std::path::PathBuf), BenchError> {
+    // Create a temporary directory for the scratch worktree.
+    // The worktree is registered with the originating repo so `git apply` works.
+    let tmp = tempfile::TempDir::new().map_err(BenchError::Io)?;
+    let scratch = tmp.path().join("scratch");
+
+    // `git worktree add --detach <scratch> <parent_sha>` — checks out parent at
+    // a new worktree path without creating a branch.
+    let ok = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["worktree", "add", "--detach"])
+        .arg(&scratch)
+        .arg(parent_sha)
+        .status()
+        .map_err(BenchError::Io)?
+        .success();
+    if !ok {
+        return Err(BenchError::Git(format!(
+            "git worktree add failed for parent_sha={parent_sha}"
+        )));
+    }
+
+    // Write the filtered patch to a file inside the scratch dir.
+    let patch_path = scratch.join(".seed.patch");
+    std::fs::write(&patch_path, filtered_diff).map_err(BenchError::Io)?;
+
+    // Apply the patch: `git -C <scratch> apply --unidiff-zero .seed.patch`.
+    let result = Command::new("git")
+        .arg("-C")
+        .arg(&scratch)
+        .args(["apply", "--unidiff-zero", ".seed.patch"])
+        .output()
+        .map_err(BenchError::Io)?;
+
+    // Clean up the patch file regardless of outcome.
+    let _ = std::fs::remove_file(&patch_path);
+
+    if !result.status.success() {
+        let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
+        // Remove the worktree before returning the error so we don't leak it.
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["worktree", "remove", "--force"])
+            .arg(&scratch)
+            .status();
+        return Err(BenchError::Git(format!(
+            "git apply failed (patch split leaked or hunk stale): {}",
+            stderr.trim()
+        )));
+    }
+
+    Ok((tmp, scratch))
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use std::process::Command;
+    use std::time::Duration;
 
     use codedb_context::contracts::{
         contract_frontier, ChangeKind, ContractStatus, FrontierDir, MAX_CONTRACT_DEPTH,
@@ -126,6 +507,7 @@ mod tests {
     use codedb_resolve::Confidence;
 
     use super::*;
+    use crate::contract_gate::run_suite_at;
     use crate::snapshot::build_parent_snapshot;
 
     // -----------------------------------------------------------------------
@@ -313,6 +695,235 @@ mod tests {
             !upstream_renegotiated.is_empty(),
             "expected ≥1 Upstream Renegotiated contract; got none. \
              all contracts={contracts:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Task 3 — `half_apply_breaks_uncalled_caller`
+    // -----------------------------------------------------------------------
+
+    /// Helper: build a 2-commit git repo where the child changes BOTH the seed
+    /// definition AND the caller (a realistic commit that also fixes the call site).
+    ///
+    /// - Parent: `pub fn x(a: u32) -> u32 { a }` + an `unchanged` separator fn
+    ///   + `pub fn mid_x() -> u32 { x(1) }` + `#[test] fn t_x()`.
+    /// - Child: `pub fn x(a: u32, b: u32) -> u32 { a + b }` (signature change)
+    ///   + `pub fn mid_x() -> u32 { x(1, 2) }` (caller updated to match)
+    ///   + `#[test] fn t_x()` asserts `mid_x() == 3`.
+    ///
+    /// The `unchanged` separator between `x` and `mid_x` ensures that git
+    /// `--unified=0` emits **separate** `@@` hunks for each change (one for `x`,
+    /// one for `mid_x`, one for `t_x`). Without the separator, adjacent edits are
+    /// coalesced into one hunk (the "non-hunk-clean seed def" edge case), which
+    /// would cause `filter_seed_def_diff` to drag the caller fix along.
+    ///
+    /// After half-apply (seed-def hunk only), the scratch tree has the 2-arg `x`
+    /// but still the 1-arg caller ⇒ compilation fails ⇒ `cargo test` emits
+    /// no per-test lines ⇒ the guard oracle returns empty (fail-closed).
+    ///
+    /// Returns `(tempdir, repo_path, parent_sha, child_sha)`.
+    fn build_sig_break_repo_with_caller_fix(
+    ) -> (tempfile::TempDir, std::path::PathBuf, String, String) {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+
+        let cargo = "[package]\nname = \"halfapply\"\nversion = \"0.0.0\"\nedition = \"2021\"\n";
+        std::fs::write(repo.join("Cargo.toml"), cargo).unwrap();
+
+        // `unchanged` separates `x` from `mid_x` so --unified=0 yields distinct hunks.
+        let parent_lib = "\
+pub fn x(a: u32) -> u32 { a }
+
+pub fn unchanged() -> u32 { 42 }
+
+pub fn mid_x() -> u32 { x(1) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn t_x() { assert_eq!(mid_x(), 1); }
+}
+";
+        std::fs::write(repo.join("src/lib.rs"), parent_lib).unwrap();
+
+        let git = |args: &[&str]| {
+            let ok = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?} failed");
+        };
+
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "t@e.com"]);
+        git(&["config", "user.name", "T"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "parent"]);
+
+        let parent_sha = {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+
+        // Child: x signature changed; mid_x updated; unchanged stays the same.
+        let child_lib = "\
+pub fn x(a: u32, b: u32) -> u32 { a + b }
+
+pub fn unchanged() -> u32 { 42 }
+
+pub fn mid_x() -> u32 { x(1, 2) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn t_x() { assert_eq!(mid_x(), 3); }
+}
+";
+        std::fs::write(repo.join("src/lib.rs"), child_lib).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "child"]);
+
+        let child_sha = {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+
+        (tmp, repo, parent_sha, child_sha)
+    }
+
+    /// Half-apply (seed-def hunks only) leaves the caller un-updated, so
+    /// `cargo test` at the scratch tree fails to compile (caller still passes
+    /// one arg to a now-two-arg `x`). Proves that:
+    ///
+    /// 1. `seed_def_spans` finds the `x` symbol's byte range.
+    /// 2. `filter_seed_def_diff` keeps only the `@@ -1 +1 @@` hunk that changes
+    ///    `x`'s definition, dropping the `mid_x` and `t_x` hunks (which are in
+    ///    separate `@@` blocks because the `unchanged` sentinel separates them).
+    /// 3. `build_broken_tree` successfully applies the filtered patch onto the
+    ///    parent worktree.
+    /// 4. `cargo test` at the broken tree returns an empty result map (the crate
+    ///    fails to compile because `mid_x` still calls `x(1)` but `x` now needs 2
+    ///    args).
+    /// 5. The scratch tree's `src/lib.rs` still contains `x(1)` (the 1-arg call)
+    ///    confirming the caller fix was NOT applied.
+    #[test]
+    fn half_apply_breaks_uncalled_caller() {
+        let (_tmp, repo, parent_sha, child_sha) = build_sig_break_repo_with_caller_fix();
+
+        // 1. Build the parent snapshot.
+        let snap = build_parent_snapshot(&repo, &parent_sha)
+            .expect("build_parent_snapshot should succeed");
+
+        // 2. Derive the proposed change from the real diff.
+        let (_change, symbols) = proposed_change_for_commit(&repo, &parent_sha, &child_sha, &snap)
+            .expect("proposed_change_for_commit should succeed");
+
+        // Only keep Signature/Removed seeds (the ones that produce an interface
+        // break worth isolating).
+        let renegotiating_seeds: Vec<SymbolChange> = symbols
+            .iter()
+            .filter(|sc| {
+                matches!(
+                    sc.kind,
+                    SymbolChangeKind::SignatureModified | SymbolChangeKind::Removed
+                )
+            })
+            .cloned()
+            .collect();
+
+        assert!(
+            !renegotiating_seeds.is_empty(),
+            "expected ≥1 SignatureModified seed; symbols={symbols:?}"
+        );
+
+        // 3. Compute seed def spans.
+        // NOTE: `compute_mechanical` marks ALL single-line function changes as
+        // `SignatureModified` (a known limitation for one-liner fns). To test
+        // `filter_seed_def_diff` in isolation, we scope the seed to the SPECIFIC
+        // symbol `x` — looked up by name in the parent index — rather than using
+        // the full `renegotiating_seeds` list (which includes `mid_x` and `t_x`,
+        // also marked SignatureModified because they are also single-liners).
+        let x_symbol_hash = snap
+            .ix
+            .by_name
+            .get("x")
+            .and_then(|v| v.first())
+            .copied()
+            .expect("symbol 'x' must be in the parent index");
+        let x_seed_only = renegotiating_seeds
+            .iter()
+            .find(|sc| sc.symbol == x_symbol_hash)
+            .cloned()
+            .expect("'x' must appear in renegotiating_seeds");
+        let spans = seed_def_spans(&snap, &[x_seed_only]);
+        assert!(
+            !spans.is_empty(),
+            "expected seed_def_spans to return non-empty map for 'x'"
+        );
+
+        // 4. Get the full diff and filter to seed-def hunks only.
+        let diff_text = git_str(&repo, &["diff", "--unified=0", &parent_sha, &child_sha])
+            .expect("git diff should succeed");
+        let filtered = filter_seed_def_diff(&diff_text, &snap, &spans);
+
+        assert!(
+            !filtered.is_empty(),
+            "filtered diff must be non-empty (the x signature hunk must survive)"
+        );
+
+        // Verify: the filtered diff must contain the `x` signature change line.
+        assert!(
+            filtered.contains("pub fn x(a: u32, b: u32)"),
+            "filtered diff must contain the new x signature; got:\n{filtered}"
+        );
+
+        // Verify: the filtered diff must NOT contain the mid_x caller update.
+        // The caller line is `x(1, 2)` (the fixed call), which is NOT in the
+        // seed-def span of `x`.
+        assert!(
+            !filtered.contains("x(1, 2)"),
+            "filtered diff must NOT contain the mid_x caller fix; got:\n{filtered}"
+        );
+
+        // 5. Materialise the broken tree.
+        let (_scratch_tmp, scratch) = build_broken_tree(&repo, &parent_sha, &filtered)
+            .expect("build_broken_tree should succeed");
+
+        // 6. Verify the scratch tree has the new x signature but the old caller.
+        let scratch_lib =
+            std::fs::read_to_string(scratch.join("src/lib.rs")).expect("read scratch lib.rs");
+        assert!(
+            scratch_lib.contains("pub fn x(a: u32, b: u32)"),
+            "scratch tree must have the new 2-arg x signature"
+        );
+        assert!(
+            scratch_lib.contains("x(1)"),
+            "scratch tree must still have the 1-arg caller (mid_x not updated)"
+        );
+
+        // 7. Run `cargo test` at the broken tree: must return empty (compile fail).
+        let results = run_suite_at(&scratch, Duration::from_secs(300))
+            .expect("run_suite_at should not return Err (compile failure is Ok(empty))");
+        assert!(
+            results.is_empty(),
+            "cargo test at broken tree must fail to compile (no test lines emitted); \
+             got {results:?}"
         );
     }
 }
