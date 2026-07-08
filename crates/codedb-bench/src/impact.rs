@@ -14,6 +14,11 @@
 //!   `codedb_context::frontier::frontier` function directly (NOT via
 //!   `context_for_task`, which text-seeds).  Takes an explicit `depth` lever so
 //!   Task 5 can ablate depth 0 / 1 / 2 / 3 without an env-var override.
+//! * [`impact_frontier_filtered`] — a thin wrapper around [`impact_frontier`]
+//!   that post-filters the returned [`Frontier`] to only the items whose `why`
+//!   chain contains at least one edge of an allowed [`codedb_resolve::EdgeKind`].
+//!   Enables the Task 5 edge-kind ablation: Calls-only, +TestsCovers,
+//!   +ImplementsTrait — isolating which edge type carries the blast-recall signal.
 //! * [`seed_files_of`] — the parent-side files of the seed symbols, used to
 //!   build the `seed_files` exclusion set for both the frontier prediction and
 //!   the ripple ground truth.
@@ -29,7 +34,7 @@ use codedb_context::frontier::{frontier, Frontier, FRONTIER_MAX_ITEMS};
 use codedb_context::packet::{SeedSource, SeedTrace};
 use codedb_query::query::resolve_symbol_ref;
 use codedb_query::result::SymbolRef;
-use codedb_resolve::Confidence;
+use codedb_resolve::{Confidence, EdgeKind};
 
 use crate::replay::BenchError;
 use crate::snapshot::ParentSnapshot;
@@ -201,6 +206,57 @@ pub fn impact_frontier(
     }
 
     frontier(ix, &seeds, depth, FRONTIER_MAX_ITEMS, floor)
+}
+
+// ---------------------------------------------------------------------------
+// Public: impact_frontier_filtered (Task 5 — edge-kind ablation)
+// ---------------------------------------------------------------------------
+
+/// Edge-kind ablation wrapper: calls [`impact_frontier`] then post-filters the
+/// [`Frontier`] to keep only items whose `why` chain contains at least one edge
+/// of a kind in `allowed_kinds`.
+///
+/// This is the Task 5 code lever for the edge-kind attribution ablation: run
+/// three passes restricting to `Calls`-only, `Calls+TestsCovers`,
+/// `Calls+TestsCovers+ImplementsTrait` and compare `blast_recall` per pass to
+/// isolate which edge type carries the recall signal.
+///
+/// ## Design
+///
+/// The frontier BFS inside `impact_frontier` already restricts traversal to
+/// `is_blast_kind` edges (Calls, References, ImplementsTrait, TestsCovers).
+/// Post-filtering the `why` chain narrows the *attribution*: an item is kept
+/// only when its *justifying* edge chain includes an edge of an allowed kind.
+/// This is a lighter-weight ablation than re-running the BFS with a restricted
+/// edge set, and it is sufficient for the "which edge kind carries the signal?"
+/// question — items reached via a Calls edge but whose `why` includes only
+/// References would not appear in a Calls-only filter, which is the honest
+/// attribution.
+///
+/// An empty `allowed_kinds` slice yields an empty frontier (every item is
+/// filtered out) — this is the expected behaviour (no allowed edges ⇒ no
+/// attributable recall).
+///
+/// `depth` and `floor` are passed directly to [`impact_frontier`]; see that
+/// function's documentation for their semantics.
+#[must_use]
+pub fn impact_frontier_filtered(
+    snap: &ParentSnapshot,
+    gt_symbols: &BTreeSet<String>,
+    depth: u32,
+    floor: Confidence,
+    allowed_kinds: &[EdgeKind],
+) -> Frontier {
+    let raw = impact_frontier(snap, gt_symbols, depth, floor);
+    let items = raw
+        .items
+        .into_iter()
+        .filter(|fi| fi.why.iter().any(|step| allowed_kinds.contains(&step.kind)))
+        .collect();
+    Frontier {
+        items,
+        truncated: raw.truncated,
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -1,5 +1,5 @@
-//! TDD fixtures for the IMPACT axis: name-grep caller baseline (Task 3) and
-//! the codedb IMPACT arm (Task 4).
+//! TDD fixtures for the IMPACT axis: name-grep caller baseline (Task 3),
+//! the codedb IMPACT arm (Task 4), and the attribution ablation (Task 5).
 //!
 //! ## What this tests (Task 3)
 //!
@@ -21,16 +21,30 @@
 //!   both prediction and ground truth by [`seed_files_of`]).
 //! * This is the "graph beats grep where grep can't" positive case — a direct
 //!   evidence that the blast-radius graph earns `depth1 > depth0`.
+//!
+//! ## What this tests (Task 5)
+//!
+//! * ATTRIBUTION ablation: the LOCATE-B1 rematch.  On the two-file fixture,
+//!   `impact_frontier(depth=0)` yields `blast_recall == 0` (no hops), while
+//!   `impact_frontier(depth=1)` yields `blast_recall == 1.0` (caller found).
+//!   The test asserts `depth0_recall < depth1_recall` — the mechanical proof that
+//!   the *graph* (not just seeding) drives the recall.  If depth 0 ties depth 1,
+//!   the graph is idle and the IMPACT claim must be killed.
+//! * Edge-kind ablation: [`impact_frontier_filtered`] lets the sweep restrict the
+//!   frontier to specific edge kinds.  A `Calls`-only filter must still surface
+//!   `src/a.rs` on the fixture; an empty filter must yield no files.
 
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command as Cmd;
 
-use codedb_bench::impact::{impact_frontier, namegrep_caller_files, seed_files_of};
-use codedb_bench::metrics::frontier_files;
+use codedb_bench::impact::{
+    impact_frontier, impact_frontier_filtered, namegrep_caller_files, seed_files_of,
+};
+use codedb_bench::metrics::{blast_recall, frontier_files, ripple_files};
 use codedb_bench::snapshot::build_parent_snapshot;
 use codedb_context::frontier::FrontierDirection;
-use codedb_resolve::Confidence;
+use codedb_resolve::{Confidence, EdgeKind};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -335,5 +349,115 @@ fn impact_frontier_depth0_upstream_is_empty() {
     assert!(
         up_files.is_empty(),
         "depth 0 must yield an empty upstream frontier; got: {up_files:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Task 5: ATTRIBUTION ablation — depth lever + blast_recall comparison
+// ---------------------------------------------------------------------------
+
+/// ATTRIBUTION ablation: the LOCATE-B1 rematch.
+///
+/// On the two-file fixture:
+/// - depth 0 → no hops → no upstream items → `blast_recall == 0` (or `None` if
+///   ripple is also empty, but the fixture has `src/a.rs` as the changed ripple
+///   file, so `blast_recall == Some(0.0)`).
+/// - depth 1 → one hop from `target` to `caller` in `src/a.rs` → upstream
+///   frontier includes `src/a.rs` → `blast_recall == Some(1.0)`.
+///
+/// `depth0_recall < depth1_recall` is the mechanical proof that the *graph*
+/// (not just seeding) drives the recall.  This is the inverse of LOCATE-B1
+/// (there, depth 0 tied all depths because graph expansion added nothing).
+/// If on the real sweep depth 0 ties depth 2, the IMPACT-graph claim must be
+/// killed honestly.
+#[test]
+fn attribution_ablation_depth0_recall_less_than_depth1_recall() {
+    let (_dir, repo, parent_sha) = setup_impact_repo();
+
+    let snap = build_parent_snapshot(&repo, &parent_sha)
+        .expect("build_parent_snapshot must succeed for ablation test");
+
+    // The oracle: `target` was the changed symbol; `src/b.rs` is the seed file.
+    // The ground-truth ripple is `src/a.rs` (changed along with `src/b.rs` in the
+    // same commit — the file that calls `target`).
+    let gt_symbols: BTreeSet<String> = ["target".to_owned()].into_iter().collect();
+    let sf = seed_files_of(&snap, &gt_symbols);
+
+    // Ground-truth changed files = seed file + caller file.
+    // The ripple (gt_files \ seed_files) = {src/a.rs}.
+    let gt_files: BTreeSet<String> = ["src/a.rs".to_owned(), "src/b.rs".to_owned()]
+        .into_iter()
+        .collect();
+    let ripple = ripple_files(&gt_files, &sf);
+    assert!(
+        !ripple.is_empty(),
+        "fixture ripple must be non-empty (src/a.rs); got: {ripple:?}"
+    );
+
+    // depth 0: no hops → empty upstream frontier → blast_recall = 0.
+    let front0 = impact_frontier(&snap, &gt_symbols, 0, Confidence::Probable);
+    let files0 = frontier_files(&front0.items, Some(FrontierDirection::Upstream), &sf);
+    let recall0 = blast_recall(&files0, &ripple).unwrap_or(0.0);
+
+    // depth 1: one hop → upstream frontier includes src/a.rs → blast_recall = 1.0.
+    let front1 = impact_frontier(&snap, &gt_symbols, 1, Confidence::Probable);
+    let files1 = frontier_files(&front1.items, Some(FrontierDirection::Upstream), &sf);
+    let recall1 = blast_recall(&files1, &ripple).expect("depth-1 frontier must surface the ripple");
+
+    assert!(
+        recall0 < recall1,
+        "depth0 blast_recall ({recall0}) must be < depth1 blast_recall ({recall1}); \
+         graph must earn its keep — if equal, IMPACT claim is dead"
+    );
+    // Sanity: depth 1 must recover all ripple files on the fixture.
+    assert!(
+        (recall1 - 1.0).abs() < 1e-6,
+        "depth1 must give recall 1.0 on the two-file fixture; got {recall1}"
+    );
+}
+
+/// Edge-kind ablation: `impact_frontier_filtered` keeps only frontier items
+/// whose `why` chain contains at least one edge of an allowed kind.
+///
+/// On the two-file fixture the `Calls` edge from `caller` → `target` is the
+/// only blast-relevant edge.  A `Calls`-only filter must still surface
+/// `src/a.rs`; filtering to `TestsCovers`-only (no such edge exists) must
+/// yield no files.
+#[test]
+fn edge_kind_ablation_calls_only_finds_caller() {
+    let (_dir, repo, parent_sha) = setup_impact_repo();
+
+    let snap = build_parent_snapshot(&repo, &parent_sha)
+        .expect("build_parent_snapshot must succeed for edge-kind ablation");
+
+    let gt_symbols: BTreeSet<String> = ["target".to_owned()].into_iter().collect();
+    let sf = seed_files_of(&snap, &gt_symbols);
+
+    // Calls-only filter: the direct cross-file call from `caller` to `target`.
+    let front_calls = impact_frontier_filtered(
+        &snap,
+        &gt_symbols,
+        2,
+        Confidence::Probable,
+        &[EdgeKind::Calls],
+    );
+    let files_calls = frontier_files(&front_calls.items, Some(FrontierDirection::Upstream), &sf);
+    assert!(
+        files_calls.contains(&"src/a.rs".to_owned()),
+        "Calls-only filter must surface src/a.rs (the direct caller); got: {files_calls:?}"
+    );
+
+    // TestsCovers-only: no such edge in the fixture → no upstream files.
+    let front_tests = impact_frontier_filtered(
+        &snap,
+        &gt_symbols,
+        2,
+        Confidence::Probable,
+        &[EdgeKind::TestsCovers],
+    );
+    let files_tests = frontier_files(&front_tests.items, Some(FrontierDirection::Upstream), &sf);
+    assert!(
+        files_tests.is_empty(),
+        "TestsCovers-only filter must yield no files on the fixture; got: {files_tests:?}"
     );
 }
