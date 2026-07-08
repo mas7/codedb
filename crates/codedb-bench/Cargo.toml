@@ -10,6 +10,7 @@ codedb-extract = { path = "../codedb-extract" }
 codedb-resolve = { path = "../codedb-resolve" }
 codedb-query = { path = "../codedb-query" }
 codedb-context = { path = "../codedb-context" }
+codedb-memory = { path = "../codedb-memory" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -27,7 +27,7 @@ repository + commit window, and (2) a real `EditorModel` implementation. See
 ## Allowed dependencies
 
 `codedb-store`, `codedb-extract`, `codedb-resolve`, `codedb-query`, `codedb-context`,
-`serde`, `serde_json`. Dev: `tempfile`. No async, no network, no GPU.
+`codedb-memory`, `serde`, `serde_json`. Dev: `tempfile`. No async, no network, no GPU.
 
 ## Lint policy
 

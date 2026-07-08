@@ -7,6 +7,7 @@ pub mod azure_editor;
 pub mod baseline;
 pub mod codedb_arm;
 pub mod contract_gate;
+pub mod contract_gate_real;
 pub mod edit_stage;
 pub mod gate;
 pub mod gate_p6;

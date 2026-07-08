@@ -243,6 +243,7 @@ version = "0.1.0"
 dependencies = [
  "codedb-context",
  "codedb-extract",
+ "codedb-memory",
  "codedb-query",
  "codedb-resolve",
  "codedb-store",
