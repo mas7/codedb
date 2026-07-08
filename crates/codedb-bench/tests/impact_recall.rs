@@ -1,6 +1,7 @@
 //! TDD fixtures for the IMPACT axis: name-grep caller baseline (Task 3),
-//! the codedb IMPACT arm (Task 4), the attribution ablation (Task 5), and
-//! the CONTRACTS precision test (Task 6).
+//! the codedb IMPACT arm (Task 4), the attribution ablation (Task 5), the
+//! CONTRACTS precision test (Task 6), and the per-task IMPACT record + aggregate
+//! (Task 7).
 //!
 //! ## What this tests (Task 3)
 //!
@@ -58,6 +59,7 @@ use codedb_bench::impact::{
     contracts_renegotiated_files, impact_frontier, impact_frontier_filtered, namegrep_caller_files,
     seed_files_of,
 };
+use codedb_bench::impact_report::{aggregate_impact, ImpactDirection, PerImpactRecord};
 use codedb_bench::metrics::{blast_recall, frontier_files, ripple_files};
 use codedb_bench::snapshot::build_parent_snapshot;
 use codedb_context::contracts::ChangeKind;
@@ -637,5 +639,146 @@ fn contracts_precision_renegotiated_recall_not_less_than_full_on_signature_chang
         reneg_recall >= full_recall * 0.99,
         "Renegotiated blast_recall ({reneg_recall:.4}) must be >= full blast_recall \
          ({full_recall:.4}) * 0.99 on a signature-change fixture"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Task 7: per-task IMPACT records + blast_recall aggregate
+// ---------------------------------------------------------------------------
+
+/// Aggregation over synthetic `blast_recall` values for two arms.
+///
+/// Rules asserted:
+/// * Tasks with `blast_recall == None` (empty-ripple, self-contained commits) are
+///   skipped from the mean — they must not be treated as 0 or 1.
+/// * The mean is computed only over the non-None records for each arm.
+/// * Two arms (`codedb-impact`, `namegrep-caller`) produce independent aggregates.
+/// * Bootstrap CI bounds satisfy `lo <= mean <= hi`.
+#[test]
+fn impact_aggregate_skips_none_and_computes_per_arm_mean() {
+    // Synthetic records for two arms, three tasks each:
+    //   task-1: codedb=Some(1.0), grep=Some(0.5)  (both arms hit part of ripple)
+    //   task-2: codedb=Some(0.5), grep=Some(0.0)  (codedb better)
+    //   task-3: codedb=None,      grep=None        (empty ripple → skipped)
+    let records = vec![
+        PerImpactRecord {
+            task_id: "task-1".to_owned(),
+            arm: "codedb-impact".to_owned(),
+            blast_recall: Some(1.0),
+            frontier_tokens: 100,
+            n_ripple: 2,
+            depth: 2,
+            direction: ImpactDirection::Upstream,
+        },
+        PerImpactRecord {
+            task_id: "task-1".to_owned(),
+            arm: "namegrep-caller".to_owned(),
+            blast_recall: Some(0.5),
+            frontier_tokens: 200,
+            n_ripple: 2,
+            depth: 0,
+            direction: ImpactDirection::Upstream,
+        },
+        PerImpactRecord {
+            task_id: "task-2".to_owned(),
+            arm: "codedb-impact".to_owned(),
+            blast_recall: Some(0.5),
+            frontier_tokens: 80,
+            n_ripple: 1,
+            depth: 2,
+            direction: ImpactDirection::Upstream,
+        },
+        PerImpactRecord {
+            task_id: "task-2".to_owned(),
+            arm: "namegrep-caller".to_owned(),
+            blast_recall: Some(0.0),
+            frontier_tokens: 160,
+            n_ripple: 1,
+            depth: 0,
+            direction: ImpactDirection::Upstream,
+        },
+        PerImpactRecord {
+            task_id: "task-3".to_owned(),
+            arm: "codedb-impact".to_owned(),
+            blast_recall: None, // empty ripple → skip
+            frontier_tokens: 0,
+            n_ripple: 0,
+            depth: 2,
+            direction: ImpactDirection::Upstream,
+        },
+        PerImpactRecord {
+            task_id: "task-3".to_owned(),
+            arm: "namegrep-caller".to_owned(),
+            blast_recall: None, // empty ripple → skip
+            frontier_tokens: 0,
+            n_ripple: 0,
+            depth: 0,
+            direction: ImpactDirection::Upstream,
+        },
+    ];
+
+    let report = aggregate_impact(&records, 42);
+
+    // Both arms must be present.
+    assert!(
+        report.by_arm.contains_key("codedb-impact"),
+        "codedb-impact arm must be in by_arm; got keys: {:?}",
+        report.by_arm.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        report.by_arm.contains_key("namegrep-caller"),
+        "namegrep-caller arm must be in by_arm; got keys: {:?}",
+        report.by_arm.keys().collect::<Vec<_>>()
+    );
+
+    // codedb-impact mean: (1.0 + 0.5) / 2 = 0.75 (task-3 skipped).
+    let codedb_agg = &report.by_arm["codedb-impact"];
+    let codedb_mean = codedb_agg
+        .blast_recall_mean
+        .expect("codedb-impact must have a non-None mean");
+    assert!(
+        (codedb_mean - 0.75).abs() < 1e-5,
+        "codedb-impact mean must be 0.75; got {codedb_mean}"
+    );
+
+    // namegrep-caller mean: (0.5 + 0.0) / 2 = 0.25 (task-3 skipped).
+    let grep_agg = &report.by_arm["namegrep-caller"];
+    let grep_mean = grep_agg
+        .blast_recall_mean
+        .expect("namegrep-caller must have a non-None mean");
+    assert!(
+        (grep_mean - 0.25).abs() < 1e-5,
+        "namegrep-caller mean must be 0.25; got {grep_mean}"
+    );
+
+    // Bootstrap CI must satisfy lo <= mean <= hi.
+    if let Some((lo, hi)) = codedb_agg.blast_recall_ci {
+        assert!(
+            lo <= codedb_mean,
+            "CI lo ({lo}) must be <= mean ({codedb_mean})"
+        );
+        assert!(
+            codedb_mean <= hi,
+            "mean ({codedb_mean}) must be <= CI hi ({hi})"
+        );
+    }
+
+    // n_scored (non-None records per arm) must be 2 (tasks 1 and 2).
+    assert_eq!(
+        codedb_agg.n_scored, 2,
+        "codedb-impact n_scored must be 2 (task-3 skipped); got {}",
+        codedb_agg.n_scored
+    );
+    assert_eq!(
+        grep_agg.n_scored, 2,
+        "namegrep-caller n_scored must be 2 (task-3 skipped); got {}",
+        grep_agg.n_scored
+    );
+
+    // Total tasks (including skipped) must be 3 per arm.
+    assert_eq!(
+        codedb_agg.n_total, 3,
+        "codedb-impact n_total must be 3; got {}",
+        codedb_agg.n_total
     );
 }
