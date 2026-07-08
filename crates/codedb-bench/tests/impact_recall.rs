@@ -1,5 +1,6 @@
 //! TDD fixtures for the IMPACT axis: name-grep caller baseline (Task 3),
-//! the codedb IMPACT arm (Task 4), and the attribution ablation (Task 5).
+//! the codedb IMPACT arm (Task 4), the attribution ablation (Task 5), and
+//! the CONTRACTS precision test (Task 6).
 //!
 //! ## What this tests (Task 3)
 //!
@@ -33,16 +34,33 @@
 //! * Edge-kind ablation: [`impact_frontier_filtered`] lets the sweep restrict the
 //!   frontier to specific edge kinds.  A `Calls`-only filter must still surface
 //!   `src/a.rs` on the fixture; an empty filter must yield no files.
+//!
+//! ## What this tests (Task 6)
+//!
+//! * CONTRACTS precision (P2): does narrowing to Renegotiated-only upstream files
+//!   keep most of the blast_recall at fewer files?
+//! * Shape proof: on `SeededChange::two_case_fixture`, a signature change produces
+//!   a Renegotiated contract and a body change produces a Preserved contract — the
+//!   structural classification is correct before any runtime oracle is consulted.
+//! * Structural Renegotiated-only recall: on the two-file graph fixture, feeding
+//!   a `SignatureModified` change for `target` to [`contracts_renegotiated_files`]
+//!   must surface `src/a.rs` (the upstream caller), giving `blast_recall == 1.0`.
+//!   When the change is `BodyModified` (Preserved), the Renegotiated set is empty
+//!   and `blast_recall` falls to `0.0`.  This is the model-free precision signal:
+//!   only signature/removal changes produce actionable Renegotiated contracts.
 
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command as Cmd;
 
+use codedb_bench::contract_gate::{run_seeded_case, SeededChange};
 use codedb_bench::impact::{
-    impact_frontier, impact_frontier_filtered, namegrep_caller_files, seed_files_of,
+    contracts_renegotiated_files, impact_frontier, impact_frontier_filtered, namegrep_caller_files,
+    seed_files_of,
 };
 use codedb_bench::metrics::{blast_recall, frontier_files, ripple_files};
 use codedb_bench::snapshot::build_parent_snapshot;
+use codedb_context::contracts::ChangeKind;
 use codedb_context::frontier::FrontierDirection;
 use codedb_resolve::{Confidence, EdgeKind};
 
@@ -459,5 +477,165 @@ fn edge_kind_ablation_calls_only_finds_caller() {
     assert!(
         files_tests.is_empty(),
         "TestsCovers-only filter must yield no files on the fixture; got: {files_tests:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Task 6: CONTRACTS precision — structural Preserved/Renegotiated split
+// ---------------------------------------------------------------------------
+
+/// Shape proof: `SeededChange::two_case_fixture` + `run_seeded_case` proves the
+/// runtime-oracle view that the frontier correctly classifies a signature break
+/// as Renegotiated (caught) and a body change as Preserved (safe).
+///
+/// This is the **runtime oracle** path (guard tests are executed).  The test
+/// confirms the P2 gate infrastructure works before we rely on the structural
+/// (model-free) classification in subsequent tests.
+#[test]
+fn contracts_shape_proof_seeded_fixture_classifies_correctly() {
+    let scenario = SeededChange::two_case_fixture();
+    let outcome = run_seeded_case(&scenario).expect("run_seeded_case must succeed on fixture");
+
+    // Fail-closed: no Preserved firewall may actually break.
+    assert_eq!(
+        outcome.score.preserved_violations, 0,
+        "Preserved firewalls must not break (silent regression): {:?}",
+        outcome.score
+    );
+
+    // The signature break (x_sig) must be caught as Renegotiated.
+    assert!(
+        outcome.score.renegotiated_caught >= 1,
+        "at least one Renegotiated break must be caught (the x_sig signature change): {:?}",
+        outcome.score
+    );
+
+    // Renegotiated recall must be >= 0.90 (the P2 gate threshold).
+    assert!(
+        outcome.score.renegotiated_recall() >= 0.90,
+        "renegotiated_recall must be >= 0.90; got {:.4}: {:?}",
+        outcome.score.renegotiated_recall(),
+        outcome.score
+    );
+}
+
+/// Structural (model-free) classification: on the two-file graph fixture, a
+/// `SignatureModified` change to `target` produces Renegotiated upstream
+/// contracts for `src/a.rs` (the direct caller), so
+/// `contracts_renegotiated_files` returns `["src/a.rs"]`.
+///
+/// This is the model-free analog of the runtime guard-test oracle: no tests are
+/// executed, only the graph structure (`Calls` edges from `target` inbound) and
+/// the `ChangeKind → upstream_status` rule.
+#[test]
+fn contracts_renegotiated_files_signature_change_surfaces_caller() {
+    let (_dir, repo, parent_sha) = setup_impact_repo();
+
+    let snap = build_parent_snapshot(&repo, &parent_sha)
+        .expect("build_parent_snapshot must succeed on impact fixture");
+
+    let gt_symbols: BTreeSet<String> = ["target".to_owned()].into_iter().collect();
+    let sf = seed_files_of(&snap, &gt_symbols);
+
+    // A signature change on `target` renegotiates every upstream contract
+    // (i.e. every caller's reliance is now the real blast radius).
+    let change_kinds: Vec<(String, ChangeKind)> =
+        vec![("target".to_owned(), ChangeKind::SignatureModified)];
+
+    let renegotiated =
+        contracts_renegotiated_files(&snap, &change_kinds, &sf, Confidence::Probable);
+
+    assert!(
+        renegotiated.contains(&"src/a.rs".to_owned()),
+        "Renegotiated-only upstream must include src/a.rs (caller of target); \
+         got: {renegotiated:?}"
+    );
+    assert!(
+        !renegotiated.contains(&"src/b.rs".to_owned()),
+        "src/b.rs (seed file) must NOT appear in Renegotiated files; \
+         got: {renegotiated:?}"
+    );
+}
+
+/// Structural (model-free) classification: a `BodyModified` change to `target`
+/// yields only Preserved contracts (body changes do not renegotiate the
+/// caller's reliance), so `contracts_renegotiated_files` returns an empty list.
+///
+/// Comparing `blast_recall` of the Renegotiated-only set (0.0) to the full
+/// frontier (1.0) proves the precision signal: Renegotiated files are exactly
+/// the actionable blast subset; Preserved files are safe to skip for blast
+/// prediction.
+#[test]
+fn contracts_renegotiated_files_body_change_yields_empty() {
+    let (_dir, repo, parent_sha) = setup_impact_repo();
+
+    let snap = build_parent_snapshot(&repo, &parent_sha)
+        .expect("build_parent_snapshot must succeed on impact fixture");
+
+    let gt_symbols: BTreeSet<String> = ["target".to_owned()].into_iter().collect();
+    let sf = seed_files_of(&snap, &gt_symbols);
+
+    // A body-only change on `target` preserves every upstream contract.
+    let change_kinds: Vec<(String, ChangeKind)> =
+        vec![("target".to_owned(), ChangeKind::BodyModified)];
+
+    let renegotiated =
+        contracts_renegotiated_files(&snap, &change_kinds, &sf, Confidence::Probable);
+
+    assert!(
+        renegotiated.is_empty(),
+        "BodyModified must yield no Renegotiated upstream files (all Preserved); \
+         got: {renegotiated:?}"
+    );
+}
+
+/// Precision comparison: on the two-file fixture with a `SignatureModified`
+/// seed, the Renegotiated-only blast_recall equals the full frontier
+/// blast_recall (both are 1.0).  This is the ideal case: contracts add
+/// *precision* (fewer files, same recall) when the change is truly interface-
+/// breaking.
+///
+/// In this fixture the full frontier and the Renegotiated frontier are
+/// identical (there is only one caller, and it is Renegotiated), so both arms
+/// score 1.0.  The test asserts `renegotiated_recall >= full_recall * 0.99`
+/// (i.e., Renegotiated does not lose recall vs the full frontier on this
+/// fixture).
+#[test]
+fn contracts_precision_renegotiated_recall_not_less_than_full_on_signature_change() {
+    let (_dir, repo, parent_sha) = setup_impact_repo();
+
+    let snap =
+        build_parent_snapshot(&repo, &parent_sha).expect("build_parent_snapshot must succeed");
+
+    let gt_symbols: BTreeSet<String> = ["target".to_owned()].into_iter().collect();
+    let sf = seed_files_of(&snap, &gt_symbols);
+
+    // Ground-truth: both src/b.rs (seed) and src/a.rs (caller) were changed.
+    // Ripple = {src/a.rs} (after removing seed file).
+    let gt_files: BTreeSet<String> = ["src/a.rs".to_owned(), "src/b.rs".to_owned()]
+        .into_iter()
+        .collect();
+    let ripple = ripple_files(&gt_files, &sf);
+    assert!(!ripple.is_empty(), "fixture ripple must be non-empty");
+
+    // Full upstream frontier blast_recall.
+    let front = impact_frontier(&snap, &gt_symbols, 2, Confidence::Probable);
+    let full_files = frontier_files(&front.items, Some(FrontierDirection::Upstream), &sf);
+    let full_recall = blast_recall(&full_files, &ripple).unwrap_or(0.0);
+
+    // Renegotiated-only blast_recall (SignatureModified).
+    let change_kinds: Vec<(String, ChangeKind)> =
+        vec![("target".to_owned(), ChangeKind::SignatureModified)];
+    let renegotiated =
+        contracts_renegotiated_files(&snap, &change_kinds, &sf, Confidence::Probable);
+    let reneg_recall = blast_recall(&renegotiated, &ripple).unwrap_or(0.0);
+
+    // Renegotiated-only must not lose recall vs the full frontier (on this fixture
+    // they should be equal since all callers of a SignatureModified symbol are
+    // Renegotiated).
+    assert!(
+        reneg_recall >= full_recall * 0.99,
+        "Renegotiated blast_recall ({reneg_recall:.4}) must be >= full blast_recall \
+         ({full_recall:.4}) * 0.99 on a signature-change fixture"
     );
 }

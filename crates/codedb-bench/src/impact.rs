@@ -30,6 +30,9 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 
+use codedb_context::contracts::{
+    contract_frontier, ChangeKind, ContractStatus, EditSite, FrontierDir, ProposedChange,
+};
 use codedb_context::frontier::{frontier, Frontier, FRONTIER_MAX_ITEMS};
 use codedb_context::packet::{SeedSource, SeedTrace};
 use codedb_query::query::resolve_symbol_ref;
@@ -295,6 +298,105 @@ pub fn seed_files_of(snap: &ParentSnapshot, gt_symbols: &BTreeSet<String>) -> BT
     }
 
     files
+}
+
+// ---------------------------------------------------------------------------
+// Public: contracts_renegotiated_files (Task 6)
+// ---------------------------------------------------------------------------
+
+/// Model-free contracts precision: upstream Renegotiated files for a proposed
+/// change.
+///
+/// For each `(name, kind)` pair in `change_kinds`, resolves `name` to a symbol
+/// hash in the parent snapshot, builds a [`ProposedChange`] with one
+/// [`EditSite`] per resolved symbol, then calls
+/// [`codedb_context::contracts::contract_frontier`] directly to classify every
+/// upstream caller as [`ContractStatus::Preserved`] or
+/// [`ContractStatus::Renegotiated`].
+///
+/// Returns the deduplicated, first-seen-order list of file paths for upstream
+/// **Renegotiated** contracts, with the `seed_files` excluded.  This is the
+/// "actionable blast subset": only symbols whose callers are genuinely exposed
+/// by the interface change appear here.  Preserved contracts (body-only changes)
+/// yield an empty result, reflecting the model-free prediction that those callers
+/// do not need to change.
+///
+/// ## Non-circular guarantee
+///
+/// `seed_files` (the origin files of the changed symbols) are excluded from the
+/// result by the same rule applied to [`crate::metrics::frontier_files`] — the
+/// seed's own file is the edit origin, not the ripple.
+///
+/// ## Confidence floor
+///
+/// `floor` is passed directly to [`contract_frontier`]; callers should use
+/// [`Confidence::Probable`] (the production default) for the main sweep or
+/// [`Confidence::Textual`] for a permissive ablation.
+///
+/// ## Note on `MAX_CONTRACT_DEPTH`
+///
+/// This function uses the [`codedb_context::contracts::MAX_CONTRACT_DEPTH`]
+/// constant (2) for the BFS depth — the same default as production serving.
+/// The Task 5 depth lever applies to the blast-radius frontier BFS
+/// ([`impact_frontier`]), not to the contracts BFS.
+#[must_use]
+pub fn contracts_renegotiated_files(
+    snap: &ParentSnapshot,
+    change_kinds: &[(String, ChangeKind)],
+    seed_files: &BTreeSet<String>,
+    floor: Confidence,
+) -> Vec<String> {
+    use codedb_context::contracts::MAX_CONTRACT_DEPTH;
+
+    let ix = &snap.ix;
+
+    // Build the proposed change from (name, kind) pairs.
+    let mut edit_sites: Vec<EditSite> = Vec::new();
+    for (name, kind) in change_kinds {
+        // Use the short name (last `::` segment) for lookup, mirroring
+        // `contract_gate.rs:200` which does `ix.by_name.get(name)`.
+        let short = name.rsplit("::").next().unwrap_or(name.as_str());
+        if let Some(ids) = ix.by_name.get(short) {
+            for &id in ids {
+                edit_sites.push(EditSite {
+                    symbol: id,
+                    kind: *kind,
+                });
+            }
+        }
+    }
+
+    if edit_sites.is_empty() {
+        return Vec::new();
+    }
+
+    let proposed = ProposedChange { edit_sites };
+    let contracts = contract_frontier(ix, &proposed, MAX_CONTRACT_DEPTH, floor);
+
+    // Collect upstream Renegotiated relier file paths, excluding seed files,
+    // deduplicated in first-seen order (deterministic: contracts are sorted).
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for c in &contracts {
+        if c.direction != FrontierDir::Upstream || c.status != ContractStatus::Renegotiated {
+            continue;
+        }
+        // Resolve the relier's file path via the symbols index.
+        let file = ix
+            .symbols
+            .get(&c.relier)
+            .and_then(|sym| ix.files.get(&sym.file))
+            .map(|ff| ff.path.clone())
+            .unwrap_or_default();
+
+        if file.is_empty() || seed_files.contains(&file) {
+            continue;
+        }
+        if seen.insert(file.clone()) {
+            out.push(file);
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
