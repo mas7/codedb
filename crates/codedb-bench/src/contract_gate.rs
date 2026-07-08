@@ -6,8 +6,10 @@
 //! [`crate::metrics::score_frontier`].
 
 use std::collections::{BTreeMap, HashMap};
+use std::io::Read as _;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -166,21 +168,72 @@ fn parse_test_results(out: &str) -> BTreeMap<String, bool> {
     m
 }
 
-/// Run the whole child test suite once and return per-test pass/fail.
+/// Run the whole test suite at `repo` and return per-test pass/fail.
 ///
-/// A compile failure yields no `test … ok` lines ⇒ empty map ⇒ every guard resolves
-/// to `None` (fail-closed). Exit code is intentionally ignored (a failing test makes
-/// `cargo test` exit non-zero but still emits the per-test lines we parse).
-fn run_suite_at_child(repo: &Path) -> Result<BTreeMap<String, bool>, BenchError> {
-    let out = Command::new("cargo")
+/// The process is polled every 10 ms; if it has not exited within `timeout` it is
+/// killed and an empty map is returned (fail-closed: every guard resolves to `None`).
+/// A compile failure also yields no `test … ok` lines ⇒ empty map ⇒ fail-closed.
+/// Exit code is intentionally ignored (a failing test makes `cargo test` exit
+/// non-zero but still emits the per-test lines we parse).
+///
+/// # Errors
+///
+/// Returns [`BenchError::Io`] if spawning the cargo process fails.
+pub(crate) fn run_suite_at(
+    repo: &Path,
+    timeout: Duration,
+) -> Result<BTreeMap<String, bool>, BenchError> {
+    let mut child = Command::new("cargo")
         .arg("test")
         .current_dir(repo)
         .env("CARGO_NET_OFFLINE", "true")
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(BenchError::Io)?;
+
+    // Drain stdout and stderr in background threads so the pipe buffers never fill
+    // and block the child (which would cause a deadlock on large test output).
+    let mut stdout_pipe = child.stdout.take().expect("stdout piped");
+    let mut stderr_pipe = child.stderr.take().expect("stderr piped");
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut buf);
+        buf
+    });
+
+    // Poll with timeout.
+    let start = Instant::now();
+    let timed_out = loop {
+        match child.try_wait().map_err(BenchError::Io)? {
+            Some(_status) => break false,
+            None => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait(); // reap to avoid zombie
+                    break true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+
+    // Collect the output (threads finish once the child has exited / been killed).
+    let stdout_bytes = stdout_thread.join().unwrap_or_default();
+    let stderr_bytes = stderr_thread.join().unwrap_or_default();
+
+    if timed_out {
+        return Ok(BTreeMap::new());
+    }
+
     let mut buf = String::new();
-    buf.push_str(&String::from_utf8_lossy(&out.stdout));
-    buf.push_str(&String::from_utf8_lossy(&out.stderr));
+    buf.push_str(&String::from_utf8_lossy(&stdout_bytes));
+    buf.push_str(&String::from_utf8_lossy(&stderr_bytes));
     Ok(parse_test_results(&buf))
 }
 
@@ -221,7 +274,7 @@ pub fn run_seeded_case(scenario: &SeededChange) -> Result<SeededOutcome, BenchEr
     let packet = context_for_task(&snap.os, snap.root, &req)?;
 
     // --- Run the child suite once; build an oracle keyed by guard-test Hash. ---
-    let results = run_suite_at_child(&repo)?;
+    let results = run_suite_at(&repo, Duration::from_secs(600))?;
     let mut oracle: HashMap<Hash, bool> = HashMap::new();
     for c in &packet.contracts {
         if let (Some(g), Some(name)) = (c.guard_test, c.guard_test_name_path.as_ref()) {
@@ -320,6 +373,79 @@ pub fn evaluate_frontier_gate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Helper: build a minimal Cargo crate at `dir` with the given `src/lib.rs` content.
+    fn write_minimal_crate(dir: &std::path::Path, lib_rs: &str) {
+        let cargo = "[package]\nname = \"tout\"\nversion = \"0.0.0\"\nedition = \"2021\"\n";
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("Cargo.toml"), cargo).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), lib_rs).unwrap();
+    }
+
+    /// `run_suite_at` returns an empty map when the timeout fires before the suite
+    /// completes, and the seeded fixture still grades correctly under a large timeout.
+    #[test]
+    fn run_suite_at_timeout_is_honored() {
+        // --- Part 1: tiny timeout kills cargo before it can finish ---
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("tout");
+        write_minimal_crate(
+            &repo,
+            r#"
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn slow_test() {
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    }
+}
+"#,
+        );
+        // 1 ms is far shorter than any cargo build; process is killed immediately.
+        let result = run_suite_at(&repo, Duration::from_millis(1))
+            .expect("run_suite_at should not error on timeout");
+        assert!(
+            result.is_empty(),
+            "timed-out run must return empty map (fail-closed); got {result:?}"
+        );
+
+        // --- Part 2: seeded fixture still passes under a generous timeout ---
+        let scenario = SeededChange::two_case_fixture();
+        let (_tmp2, seeded_repo, parent_sha) =
+            build_seeded_repo(&scenario).expect("build seeded repo");
+        // Check out the child (HEAD) — run_suite_at runs at whatever HEAD is in the repo.
+        // build_seeded_repo leaves HEAD at the child commit, so run directly.
+        let suite = run_suite_at(&seeded_repo, Duration::from_secs(600))
+            .expect("run_suite_at on seeded repo");
+        // The child commit keeps t_body passing; t_sig fails at runtime.
+        // Either way the map must be non-empty (tests ran, not timed out).
+        assert!(
+            !suite.is_empty(),
+            "seeded fixture must produce test results under large timeout; got empty map"
+        );
+        // Confirm t_body passes and t_sig fails (the seeded oracle contract).
+        let t_body = suite
+            .iter()
+            .find(|(k, _)| k.ends_with("t_body"))
+            .map(|(_, v)| *v);
+        let t_sig = suite
+            .iter()
+            .find(|(k, _)| k.ends_with("t_sig"))
+            .map(|(_, v)| *v);
+        assert_eq!(
+            t_body,
+            Some(true),
+            "t_body must pass in child (body-only change)"
+        );
+        assert_eq!(
+            t_sig,
+            Some(false),
+            "t_sig must fail in child (value changed from 1 to 5)"
+        );
+
+        // Ensure parent_sha is used (suppress unused warning for the binding).
+        let _ = parent_sha;
+    }
 
     #[test]
     fn seeded_signature_break_is_caught_body_change_is_safe() {
