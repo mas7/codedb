@@ -566,6 +566,15 @@ pub fn run_real_case(
     // ------------------------------------------------------------------ 3.
     // Skip commits with no interface-breaking seed (BodyModified/Added/Moved)
     // → Inconclusive up front (no measurable break to induce).
+    //
+    // Also exclude test functions (symbols with outgoing TestsCovers edges):
+    // - Test functions are one-liners and are often over-classified as
+    //   SignatureModified by compute_mechanical when their assertion changes.
+    // - Including them as seeds causes filter_seed_def_diff to apply the
+    //   updated test assertion to the scratch tree, which makes the test pass
+    //   rather than fail (it was the assertion that was being tested, not the
+    //   caller behaviour).
+    // - Only non-test interface symbols should form the "broken seed".
     // ------------------------------------------------------------------
     let renegotiating: Vec<_> = seeds
         .iter()
@@ -575,6 +584,7 @@ pub fn run_real_case(
                 ChangeKind::SignatureModified | ChangeKind::Removed
             )
         })
+        .filter(|sc| !is_test_symbol(&snap.ix, sc.symbol))
         .cloned()
         .collect();
 
@@ -663,6 +673,311 @@ pub fn run_real_case(
 /// Used to match guard-test name paths to libtest output paths in [`run_real_case`].
 fn short_seg(name: &str) -> &str {
     name.rsplit("::").next().unwrap_or(name)
+}
+
+/// Return `true` when `sym` is a test function (i.e. it has at least one
+/// outgoing `TestsCovers` edge in the parent index).
+///
+/// Test functions are excluded from the `renegotiating` seed list in
+/// [`run_real_case`] because `compute_mechanical` over-classifies one-liner
+/// test functions as `SignatureModified` when only their assertion changes.
+/// Including them as seeds would cause [`filter_seed_def_diff`] to apply the
+/// updated assertion to the scratch tree, which makes the assertion pass
+/// rather than fail — defeating the oracle.
+fn is_test_symbol(ix: &codedb_query::index::Indexes, sym: codedb_store::Hash) -> bool {
+    use codedb_resolve::EdgeKind;
+    ix.edges_out
+        .get(&sym)
+        .map(|edges| edges.iter().any(|er| er.kind == EdgeKind::TestsCovers))
+        .unwrap_or(false)
+}
+
+// ---------------------------------------------------------------------------
+// Task 5 — repo-level driver + aggregate
+// ---------------------------------------------------------------------------
+
+/// Per-commit category assigned by the driver.
+///
+/// Used to produce the interpretability breakdown required by the plan
+/// (body-only / compile-fail / no-break are semantically distinct).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommitCategory {
+    /// The commit produced ≥1 actual break observable via per-test oracle lines.
+    Measurable,
+    /// No interface-breaking seed (body-only / added-only / moved-only change).
+    BodyOnly,
+    /// No in-scope `.rs` changes (filtered by `build_task`).
+    OutOfScope,
+    /// `build_broken_tree` or patch-apply failed (likely split leaked).
+    SplitFailed,
+    /// The broken tree failed to compile as a whole (no per-test lines emitted).
+    CompileFail,
+    /// Interface-breaking seed existed but no T1-guarded caller in the parent index.
+    NoGuardedCaller,
+}
+
+/// Result of processing one commit through the driver.
+#[derive(Debug, Clone)]
+pub struct CommitResult {
+    /// The commit's child SHA (as enumerated).
+    pub child_sha: String,
+    /// The commit's parent SHA (resolved by `build_task`).
+    pub parent_sha: String,
+    /// Category assigned by the driver.
+    pub category: CommitCategory,
+    /// Score from `run_real_case` (zero-filled for non-measurable commits).
+    pub score: crate::metrics::FrontierScore,
+    /// Verdict from `run_real_case` (Inconclusive for non-measurable commits).
+    pub verdict: crate::contract_gate::FrontierVerdict,
+    /// Human-readable diagnostic reasons from `evaluate_frontier_gate`.
+    pub reasons: Vec<String>,
+}
+
+/// Aggregate report for one repository run.
+#[derive(Debug)]
+pub struct RealRepoReport {
+    /// Total commits enumerated (non-merge, capped at `max_tasks`).
+    pub total_commits: usize,
+    /// Commits that passed the `is_in_scope` filter in [`crate::replay::build_task`].
+    pub in_scope: usize,
+    /// Commits with `actual_breaks >= 1` (the gate's admissible population).
+    pub measurable: usize,
+    /// Commits that resolved to Inconclusive or were out of scope.
+    pub inconclusive_count: usize,
+    /// Sum of per-commit [`crate::metrics::FrontierScore`]s across ALL measurable
+    /// commits. Precision/recall are ratios over this pooled denominator.
+    pub pooled_score: crate::metrics::FrontierScore,
+    /// Gate verdict applied to `pooled_score`.
+    pub verdict: crate::contract_gate::FrontierVerdict,
+    /// Human-readable reasons from [`crate::contract_gate::evaluate_frontier_gate`].
+    pub reasons: Vec<String>,
+    /// Per-commit results for the interpretability breakdown.
+    pub per_commit: Vec<CommitResult>,
+}
+
+/// Run the IMPACT contract gate against all in-scope commits of `repo`.
+///
+/// Enumerates up to `max_tasks` non-merge commits (newest-first via
+/// [`crate::replay::selected_commits`]), filters to in-scope commits via
+/// [`crate::replay::build_task`], runs [`run_real_case`] for each, aggregates
+/// the [`crate::metrics::FrontierScore`]s, and applies
+/// [`crate::contract_gate::evaluate_frontier_gate`] once on the pooled score.
+///
+/// The pooled score is the correct aggregation: precision/recall are ratios over
+/// ALL scored contracts, not averages-of-averages.
+///
+/// # Inconclusive breakdown
+///
+/// The driver distinguishes five Inconclusive sub-causes (see [`CommitCategory`]):
+/// - `BodyOnly` — no interface-breaking seed (the majority on real repos).
+/// - `OutOfScope` — filtered by `build_task` (CI/docs/Cargo-only).
+/// - `SplitFailed` — the seed-def patch did not apply cleanly.
+/// - `CompileFail` — the broken tree failed to compile (no per-test lines).
+/// - `NoGuardedCaller` — interface break but no T1-guarded caller in the index.
+///
+/// # Errors
+///
+/// Returns [`crate::replay::BenchError`] only on hard infrastructure failures
+/// (git subprocess errors listing commits). Per-commit errors are classified as
+/// Inconclusive and recorded in `per_commit`.
+pub fn run_real_repo(
+    repo: &Path,
+    max_tasks: usize,
+    timeout: std::time::Duration,
+) -> Result<RealRepoReport, BenchError> {
+    use crate::contract_gate::{evaluate_frontier_gate, FrontierGateConfig, FrontierVerdict};
+    use crate::metrics::FrontierScore;
+    use crate::replay::{build_task, selected_commits};
+
+    let child_shas = selected_commits(repo, max_tasks)?;
+    let total_commits = child_shas.len();
+
+    let mut in_scope = 0usize;
+    let mut measurable = 0usize;
+    let mut inconclusive_count = 0usize;
+    let mut pooled = FrontierScore {
+        preserved_safe: 0,
+        preserved_violations: 0,
+        renegotiated_caught: 0,
+        actual_breaks: 0,
+    };
+    let mut per_commit: Vec<CommitResult> = Vec::new();
+
+    for child_sha in &child_shas {
+        // Filter to in-scope commits (touches .rs, not Cargo-only, not fmt-only, etc.).
+        let task = match build_task(repo, child_sha) {
+            Ok(Some(t)) => t,
+            Ok(None) => {
+                // Out of scope: record and count as inconclusive.
+                let (v, r) = evaluate_frontier_gate(
+                    &FrontierScore {
+                        preserved_safe: 0,
+                        preserved_violations: 0,
+                        renegotiated_caught: 0,
+                        actual_breaks: 0,
+                    },
+                    &FrontierGateConfig::default(),
+                );
+                inconclusive_count += 1;
+                per_commit.push(CommitResult {
+                    child_sha: child_sha.clone(),
+                    parent_sha: String::new(),
+                    category: CommitCategory::OutOfScope,
+                    score: FrontierScore {
+                        preserved_safe: 0,
+                        preserved_violations: 0,
+                        renegotiated_caught: 0,
+                        actual_breaks: 0,
+                    },
+                    verdict: v,
+                    reasons: r,
+                });
+                continue;
+            }
+            Err(e) => {
+                // Infrastructure error on this commit; treat as Inconclusive.
+                let (v, _reasons) = evaluate_frontier_gate(
+                    &FrontierScore {
+                        preserved_safe: 0,
+                        preserved_violations: 0,
+                        renegotiated_caught: 0,
+                        actual_breaks: 0,
+                    },
+                    &FrontierGateConfig::default(),
+                );
+                inconclusive_count += 1;
+                per_commit.push(CommitResult {
+                    child_sha: child_sha.clone(),
+                    parent_sha: String::new(),
+                    category: CommitCategory::CompileFail,
+                    score: FrontierScore {
+                        preserved_safe: 0,
+                        preserved_violations: 0,
+                        renegotiated_caught: 0,
+                        actual_breaks: 0,
+                    },
+                    verdict: v,
+                    reasons: vec![format!("build_task error: {e}")],
+                });
+                continue;
+            }
+        };
+
+        in_scope += 1;
+        let parent_sha = task.parent.clone();
+
+        // Run the full end-to-end case.
+        let outcome = match run_real_case(repo, &parent_sha, child_sha, timeout) {
+            Ok(o) => o,
+            Err(e) => {
+                // Hard infrastructure error (e.g. git subprocess failed).
+                let (v, _reasons) = evaluate_frontier_gate(
+                    &FrontierScore {
+                        preserved_safe: 0,
+                        preserved_violations: 0,
+                        renegotiated_caught: 0,
+                        actual_breaks: 0,
+                    },
+                    &FrontierGateConfig::default(),
+                );
+                inconclusive_count += 1;
+                per_commit.push(CommitResult {
+                    child_sha: child_sha.clone(),
+                    parent_sha: parent_sha.clone(),
+                    category: CommitCategory::CompileFail,
+                    score: FrontierScore {
+                        preserved_safe: 0,
+                        preserved_violations: 0,
+                        renegotiated_caught: 0,
+                        actual_breaks: 0,
+                    },
+                    verdict: v,
+                    reasons: vec![format!("run_real_case error: {e}")],
+                });
+                continue;
+            }
+        };
+
+        // Classify the outcome.
+        let category = classify_outcome(&outcome);
+
+        // Accumulate pooled score (sum the four counters).
+        pooled.preserved_safe += outcome.score.preserved_safe;
+        pooled.preserved_violations += outcome.score.preserved_violations;
+        pooled.renegotiated_caught += outcome.score.renegotiated_caught;
+        pooled.actual_breaks += outcome.score.actual_breaks;
+
+        if outcome.score.actual_breaks >= 1 {
+            measurable += 1;
+        } else {
+            inconclusive_count += 1;
+        }
+
+        per_commit.push(CommitResult {
+            child_sha: child_sha.clone(),
+            parent_sha: parent_sha.clone(),
+            category,
+            score: outcome.score,
+            verdict: outcome.verdict,
+            reasons: outcome.reasons,
+        });
+    }
+
+    // Apply the gate once to the pooled score.
+    let (verdict, reasons) = evaluate_frontier_gate(&pooled, &FrontierGateConfig::default());
+
+    // If the verdict is Continue but the pool is empty, override to Inconclusive.
+    let verdict = if total_commits == 0 || (pooled.actual_breaks == 0 && measurable == 0) {
+        FrontierVerdict::Inconclusive
+    } else {
+        verdict
+    };
+
+    Ok(RealRepoReport {
+        total_commits,
+        in_scope,
+        measurable,
+        inconclusive_count,
+        pooled_score: pooled,
+        verdict,
+        reasons,
+        per_commit,
+    })
+}
+
+/// Classify a [`RealOutcome`] into a [`CommitCategory`].
+///
+/// Inspects the outcome's reasons (which include the `run_real_case` Inconclusive
+/// sub-cause string) to distinguish body-only, compile-fail, and no-guarded-caller.
+fn classify_outcome(outcome: &RealOutcome) -> CommitCategory {
+    use crate::contract_gate::FrontierVerdict;
+
+    if outcome.score.actual_breaks >= 1 {
+        return CommitCategory::Measurable;
+    }
+
+    // Inspect the reasons string for sub-cause hints from run_real_case.
+    let reasons_text: String = outcome.reasons.concat();
+
+    if reasons_text.contains("no signature/removed seed") {
+        CommitCategory::BodyOnly
+    } else if reasons_text.contains("split leaked")
+        || reasons_text.contains("build_broken_tree failed")
+    {
+        CommitCategory::SplitFailed
+    } else if reasons_text.contains("seed symbols not in parent index")
+        || reasons_text.contains("no seed-def hunks")
+    {
+        // Seed not indexed (new symbol, or structural resolution gap) — treat as
+        // NoGuardedCaller (the interface changed but the index has no callers).
+        CommitCategory::NoGuardedCaller
+    } else if outcome.verdict == FrontierVerdict::Inconclusive {
+        // Catch-all: Inconclusive with no specific hint → compile-fail or no break.
+        CommitCategory::CompileFail
+    } else {
+        // OfflineOnly or Continue with 0 breaks (should not normally happen).
+        CommitCategory::CompileFail
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1156,6 +1471,238 @@ mod tests {
         eprintln!(
             "real_case_signature_break_is_caught: verdict={:?} reasons={:?}",
             outcome.verdict, outcome.reasons
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Task 5 — `repo_driver_pools_scores`
+    // -----------------------------------------------------------------------
+
+    /// Build a multi-commit git repo designed to exercise `run_real_repo`:
+    ///
+    /// - **Commit 1 (initial):** sets up the full module — `x` (one-liner, the
+    ///   measurable seed), `mid_x` (calls `x`, the T1-guarded relier), `y_body`
+    ///   (multi-line function), `mid_y`, and tests for both.
+    ///
+    /// - **Commit 2 (measurable — body-change on one-liner `x`):** changes `x`
+    ///   from `{ 1 }` to `{ 42 }`. Because `x` is a one-liner, `compute_mechanical`
+    ///   classifies the hunk as `SignatureModified` (the whole line overlaps the
+    ///   signature region). After half-apply the broken tree has `x()` returning 42
+    ///   but `t_x` still asserts `mid_x() == 1` → `t_x` FAILS at runtime (same
+    ///   calling convention, no compile error) → `actual_breaks = 1`. `mid_x` has
+    ///   a `TestsCovers(t_x, mid_x)` edge → T1 contract → measurable.
+    ///
+    /// - **Commit 3 (Inconclusive — body-change on multi-liner `y_body`):** changes
+    ///   the body line of `y_body` (multi-liner so the hunk only touches the body
+    ///   line, not the signature line) → `compute_mechanical` classifies it as
+    ///   `BodyModified` → `run_real_case` returns Inconclusive early.
+    ///
+    /// - **Commit 4 (Inconclusive — another body-change on `y_body`):** changes
+    ///   `y_body` again → another `BodyModified` → Inconclusive.
+    ///
+    /// **Result:** 4 total commits, 3 in-scope (commits 2–4), 1 measurable (commit
+    /// 2), 2 Inconclusive in-scope (commits 3–4), plus commit 1 (root commit, no
+    /// parent → `build_task` returns None → also counted as inconclusive/out-of-scope).
+    ///
+    /// Returns `(tempdir, repo_path)`.
+    fn build_driver_fixture_repo() -> (tempfile::TempDir, std::path::PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+
+        let cargo = "[package]\nname = \"driverfix\"\nversion = \"0.0.0\"\nedition = \"2021\"\n";
+        std::fs::write(repo.join("Cargo.toml"), cargo).unwrap();
+
+        let git = |args: &[&str]| {
+            let ok = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?} failed");
+        };
+
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "t@e.com"]);
+        git(&["config", "user.name", "T"]);
+
+        // ---- Commit 1: initial state ----
+        // `x` is a one-liner (returns 1); `y_body` is a multi-liner (returns 2).
+        // `mid_x` calls `x`; `mid_y` calls `y_body`.
+        // `t_x` covers `mid_x`; `t_y` covers `mid_y`.
+        //
+        // IMPORTANT: test functions call the intermediate via `let v = mid_x();`
+        // (direct call stored in a variable), NOT `assert_eq!(mid_x(), ...)`.
+        // This matches the seeded-gate fixture style and ensures the extractor
+        // captures the `Calls(t_x → mid_x)` edge (required for `TestsCovers`
+        // edge derivation and therefore T1 contracts).
+        let lib_v1 = "\
+pub fn x() -> u32 { 1 }
+pub fn mid_x() -> u32 { let a = x(); a }
+
+pub fn y_body() -> u32 {
+    2
+}
+pub fn mid_y() -> u32 { let a = y_body(); a }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn t_x() { let v = mid_x(); assert_eq!(v, 1); }
+    #[test]
+    fn t_y() { let v = mid_y(); assert_eq!(v, 2); }
+}
+";
+        std::fs::write(repo.join("src/lib.rs"), lib_v1).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "initial: add x and y_body"]);
+
+        // ---- Commit 2: measurable — one-liner x value change ----
+        // x goes from { 1 } to { 42 }. Same type signature → callers compile but
+        // t_x fails at runtime after half-apply (because t_x still asserts v == 1).
+        // mid_x and t_x are intentionally NOT updated so the oracle sees t_x fail.
+        let lib_v2 = "\
+pub fn x() -> u32 { 42 }
+pub fn mid_x() -> u32 { let a = x(); a }
+
+pub fn y_body() -> u32 {
+    2
+}
+pub fn mid_y() -> u32 { let a = y_body(); a }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn t_x() { let v = mid_x(); assert_eq!(v, 42); }
+    #[test]
+    fn t_y() { let v = mid_y(); assert_eq!(v, 2); }
+}
+";
+        std::fs::write(repo.join("src/lib.rs"), lib_v2).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "change x value to 42"]);
+
+        // ---- Commit 3: Inconclusive — multi-liner y_body body change ----
+        // The body line `2` changes to `3`; the `pub fn y_body() -> u32 {` header
+        // line stays the same. `--unified=0` emits a hunk touching only line 5
+        // (`    2` → `    3`), which does NOT overlap the signature region on line 4.
+        // `compute_mechanical` classifies it as `BodyModified` → Inconclusive.
+        // Note: `t_y` assertion also updates (one-liner), but `y_body` is NOT a
+        // one-liner so it gets `BodyModified` and `run_real_case` returns early.
+        let lib_v3 = "\
+pub fn x() -> u32 { 42 }
+pub fn mid_x() -> u32 { let a = x(); a }
+
+pub fn y_body() -> u32 {
+    3
+}
+pub fn mid_y() -> u32 { let a = y_body(); a }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn t_x() { let v = mid_x(); assert_eq!(v, 42); }
+    #[test]
+    fn t_y() { let v = mid_y(); assert_eq!(v, 3); }
+}
+";
+        std::fs::write(repo.join("src/lib.rs"), lib_v3).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "change y_body to return 3"]);
+
+        // ---- Commit 4: Inconclusive — another multi-liner y_body body change ----
+        let lib_v4 = "\
+pub fn x() -> u32 { 42 }
+pub fn mid_x() -> u32 { let a = x(); a }
+
+pub fn y_body() -> u32 {
+    100
+}
+pub fn mid_y() -> u32 { let a = y_body(); a }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn t_x() { let v = mid_x(); assert_eq!(v, 42); }
+    #[test]
+    fn t_y() { let v = mid_y(); assert_eq!(v, 100); }
+}
+";
+        std::fs::write(repo.join("src/lib.rs"), lib_v4).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "change y_body to return 100"]);
+
+        (tmp, repo)
+    }
+
+    /// `run_real_repo` pools scores correctly across a 4-commit fixture:
+    ///
+    /// - Commit 2 (x one-liner change) produces ≥1 actual break (measurable).
+    /// - Commits 3 and 4 (y_body multi-liner changes) are Inconclusive (BodyModified).
+    /// - Commit 1 (root) is skipped by `build_task` (no parent).
+    ///
+    /// Asserts: `measurable >= 1`, `pooled_score.actual_breaks >= 1`.
+    ///
+    /// Also sanity-checks the fail-closed invariant:
+    /// `pooled_score.preserved_violations == 0` (no firewall broke).
+    #[test]
+    fn repo_driver_pools_scores() {
+        let (_tmp, repo) = build_driver_fixture_repo();
+
+        let report = run_real_repo(&repo, 100, Duration::from_secs(300))
+            .expect("run_real_repo should succeed");
+
+        eprintln!(
+            "repo_driver_pools_scores: total={} in_scope={} measurable={} \
+             inconclusive={} pooled={:?} verdict={:?}",
+            report.total_commits,
+            report.in_scope,
+            report.measurable,
+            report.inconclusive_count,
+            report.pooled_score,
+            report.verdict,
+        );
+
+        // The fixture must find at least one measurable commit (commit 2).
+        assert!(
+            report.measurable >= 1,
+            "expected ≥1 measurable commit; got {} (inconclusive={}). \
+             per_commit={:?}",
+            report.measurable,
+            report.inconclusive_count,
+            report
+                .per_commit
+                .iter()
+                .map(|c| (&c.child_sha[..8], &c.category, c.score.actual_breaks))
+                .collect::<Vec<_>>(),
+        );
+
+        // The pooled score must have at least one actual break.
+        assert!(
+            report.pooled_score.actual_breaks >= 1,
+            "expected pooled_score.actual_breaks >= 1; got {:?}",
+            report.pooled_score,
+        );
+
+        // Fail-closed: no preserved firewall may have broken.
+        assert_eq!(
+            report.pooled_score.preserved_violations, 0,
+            "preserved_violations must be 0 (fail-closed); pooled={:?}",
+            report.pooled_score,
+        );
+
+        // There must be Inconclusive commits (commits 3, 4, and possibly 1).
+        assert!(
+            report.inconclusive_count >= 2,
+            "expected ≥2 Inconclusive commits (commits 3, 4 + maybe root); \
+             got {} inconclusive",
+            report.inconclusive_count,
         );
     }
 }
