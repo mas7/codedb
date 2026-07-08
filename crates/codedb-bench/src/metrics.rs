@@ -58,6 +58,45 @@ pub fn recall_at_k(ordered: &[String], gt: &BTreeSet<String>, k: usize) -> Optio
 }
 
 // ---------------------------------------------------------------------------
+// ripple_files
+// ---------------------------------------------------------------------------
+
+/// The ripple-only ground truth for one replay task: the changed files MINUS the
+/// files that the seed (changed-symbol) set already lives in.
+///
+/// `seed_files` are the parent-side files of the seed symbols (the origin of the
+/// change). `other_changed = gt_files \ seed_files` is the observed ripple — the
+/// files a change had to touch that are NOT where the edit itself sits. Scoring a
+/// blast-radius predictor against `other_changed` (not `gt_files`) makes the test
+/// non-circular: a frontier trivially "reaches" the seed's own file, so crediting
+/// that would inflate every arm equally and measure nothing.
+#[must_use]
+pub fn ripple_files(
+    gt_files: &BTreeSet<String>,
+    seed_files: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    gt_files.difference(seed_files).cloned().collect()
+}
+
+// ---------------------------------------------------------------------------
+// blast_recall
+// ---------------------------------------------------------------------------
+
+/// Blast recall: the fraction of the ripple (`other_changed`) that `frontier_files`
+/// reaches. `frontier_files` is the deduped, ordered file list surfaced by a
+/// blast-radius arm (codedb frontier OR the name-grep caller baseline), already
+/// with the seed files removed.
+///
+/// Returns `None` when `other_changed` is empty (a self-contained commit whose
+/// only changed file is the seed's own file — the data point is skipped, exactly
+/// as `recall_at_k` skips empty gt).
+#[must_use]
+pub fn blast_recall(frontier_files: &[String], other_changed: &BTreeSet<String>) -> Option<f32> {
+    // Reuses the same ratio semantics as recall_at_k with k = all.
+    recall_at_k(frontier_files, other_changed, usize::MAX)
+}
+
+// ---------------------------------------------------------------------------
 // pass_rate
 // ---------------------------------------------------------------------------
 
@@ -1035,6 +1074,34 @@ mod tests {
             contracts: vec![],
         };
         assert!((served_cold_divergence(&mk("a.rs"), &mk("b.rs")) - 1.0).abs() < 1e-6);
+    }
+
+    // -----------------------------------------------------------------------
+    // ripple_files + blast_recall (Task 1)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn ripple_excludes_seed_files() {
+        let gt: BTreeSet<String> = ["a.rs", "b.rs", "c.rs"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let seed: BTreeSet<String> = ["a.rs".to_owned()].into_iter().collect();
+        let ripple = ripple_files(&gt, &seed);
+        assert_eq!(
+            ripple,
+            ["b.rs", "c.rs"].iter().map(|s| s.to_string()).collect()
+        );
+    }
+
+    #[test]
+    fn blast_recall_half_and_none_on_empty_ripple() {
+        let front = vec!["b.rs".to_owned(), "z.rs".to_owned()];
+        let ripple: BTreeSet<String> = ["b.rs", "c.rs"].iter().map(|s| s.to_string()).collect();
+        // Frontier hits b.rs (1 of 2 ripple files) → 0.5.
+        assert!((blast_recall(&front, &ripple).expect("some") - 0.5).abs() < 1e-6);
+        // Empty ripple (self-contained commit) → None (skip).
+        assert!(blast_recall(&front, &BTreeSet::new()).is_none());
     }
 
     // ------------------------------------------------------------------
