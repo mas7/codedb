@@ -79,6 +79,45 @@ pub fn ripple_files(
 }
 
 // ---------------------------------------------------------------------------
+// frontier_files
+// ---------------------------------------------------------------------------
+
+/// Extract a deduplicated, first-seen-order list of file paths from a frontier,
+/// with optional direction filtering and seed-file exclusion.
+///
+/// Rules applied in order:
+///
+/// 1. Items with an empty `file` field are skipped (unresolved symbols).
+/// 2. Items whose `file` is in `seed_files` are skipped (origin of the change;
+///    scoring against them would be circular — they are the seeds, not the ripple).
+/// 3. If `dir` is `Some(d)`, only items whose `direction == d` are kept.
+/// 4. Deduplication: only the first occurrence of each file path is kept, preserving
+///    iteration order (so the result is deterministic given a deterministic frontier).
+#[must_use]
+pub fn frontier_files(
+    items: &[codedb_context::frontier::FrontierItem],
+    dir: Option<codedb_context::frontier::FrontierDirection>,
+    seed_files: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for fi in items {
+        if fi.file.is_empty() || seed_files.contains(&fi.file) {
+            continue;
+        }
+        if let Some(d) = dir {
+            if fi.direction != d {
+                continue;
+            }
+        }
+        if seen.insert(fi.file.clone()) {
+            out.push(fi.file.clone());
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
 // blast_recall
 // ---------------------------------------------------------------------------
 
@@ -1074,6 +1113,45 @@ mod tests {
             contracts: vec![],
         };
         assert!((served_cold_divergence(&mk("a.rs"), &mk("b.rs")) - 1.0).abs() < 1e-6);
+    }
+
+    // -----------------------------------------------------------------------
+    // frontier_files (Task 2)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn frontier_files_direction_filter_and_seed_exclusion() {
+        use codedb_context::frontier::{FrontierDirection, FrontierItem};
+        use codedb_resolve::Confidence;
+
+        let mk = |file: &str, dir: FrontierDirection| FrontierItem {
+            symbol: Hash::of(file.as_bytes()),
+            name_path: format!("crate::{file}"),
+            file: file.to_owned(),
+            direction: dir,
+            depth: 1,
+            min_confidence: Confidence::Exact,
+            why: vec![],
+        };
+
+        let items = vec![
+            mk("src/a.rs", FrontierDirection::Upstream),
+            mk("src/b.rs", FrontierDirection::Downstream),
+            mk("src/seed.rs", FrontierDirection::Upstream), // in seed_files → excluded
+        ];
+        let seed_files: BTreeSet<String> = ["src/seed.rs".to_owned()].into_iter().collect();
+
+        // direction=None: both non-seed files, order matches item order.
+        let all = frontier_files(&items, None, &seed_files);
+        assert_eq!(all, vec!["src/a.rs", "src/b.rs"]);
+
+        // direction=Some(Upstream): only the upstream non-seed file.
+        let up = frontier_files(&items, Some(FrontierDirection::Upstream), &seed_files);
+        assert_eq!(up, vec!["src/a.rs"]);
+
+        // direction=Some(Downstream): only the downstream file.
+        let down = frontier_files(&items, Some(FrontierDirection::Downstream), &seed_files);
+        assert_eq!(down, vec!["src/b.rs"]);
     }
 
     // -----------------------------------------------------------------------
