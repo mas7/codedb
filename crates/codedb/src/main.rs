@@ -437,6 +437,25 @@ enum BenchCmd {
         #[arg(long, default_value = "impact-out")]
         out: PathBuf,
     },
+    /// Run the IMPACT contract gate against ONE real repo (half-apply isolation).
+    ///
+    /// Enumerates non-merge commits, derives edit-site `ChangeKind`s from the
+    /// real unified diff via `compute_mechanical`, induces the break by
+    /// half-applying only the seed-def hunks onto a scratch worktree, and grades
+    /// the parent-served contract frontier against the broken-tree `cargo test`
+    /// oracle.  Completely model-free.
+    ImpactContracts {
+        /// The git repository to evaluate.
+        #[arg(long)]
+        repo: PathBuf,
+        /// Maximum number of non-merge commits to evaluate (`all` = no limit,
+        /// capped at 10 000).
+        #[arg(long, default_value = "all")]
+        tasks: String,
+        /// Per-commit `cargo test` wall-clock timeout in seconds.
+        #[arg(long, default_value_t = 600)]
+        test_timeout_secs: u64,
+    },
     /// Run the P6 longitudinal served-vs-cold experiment and write results.
     Longitudinal {
         /// The git repository to replay.
@@ -866,6 +885,61 @@ fn main() -> anyhow::Result<()> {
                 println!();
                 print!("{table}");
                 println!("report written to: {}", out.display());
+            }
+            BenchCmd::ImpactContracts {
+                repo,
+                tasks,
+                test_timeout_secs,
+            } => {
+                use std::time::Duration;
+
+                use codedb_bench::contract_gate::FrontierVerdict;
+                use codedb_bench::contract_gate_real::run_real_repo;
+
+                // Parse --tasks: "all" → 10_000, otherwise a usize.
+                let max_tasks: usize = if tasks.eq_ignore_ascii_case("all") {
+                    10_000
+                } else {
+                    tasks.parse::<usize>().with_context(|| {
+                        format!("--tasks must be a number or 'all', got '{tasks}'")
+                    })?
+                };
+
+                let timeout = Duration::from_secs(test_timeout_secs);
+                let report = run_real_repo(&repo, max_tasks, timeout).with_context(|| {
+                    format!("impact-contracts run failed for {}", repo.display())
+                })?;
+
+                // Compute pooled precision/recall for the summary line.
+                let precision = report.pooled_score.preserved_precision();
+                let recall = report.pooled_score.renegotiated_recall();
+
+                println!("repo HEAD:  {}", repo_head_sha(&repo));
+                println!(
+                    "measurable: {}/{} commits (rest Inconclusive: body-only/compile-fail/no-break)",
+                    report.measurable, report.total_commits,
+                );
+                println!(
+                    "preserved_precision: {:.4}  (safe={} violations={})",
+                    precision,
+                    report.pooled_score.preserved_safe,
+                    report.pooled_score.preserved_violations,
+                );
+                println!(
+                    "renegotiated_recall: {:.4}  (caught={}/{})",
+                    recall,
+                    report.pooled_score.renegotiated_caught,
+                    report.pooled_score.actual_breaks,
+                );
+                println!("n_breaks:           {}", report.pooled_score.actual_breaks,);
+                println!("verdict:            {:?}", report.verdict);
+
+                // Exit codes: 0 = Continue, 1 = OfflineOnly (fail), 3 = Inconclusive.
+                match report.verdict {
+                    FrontierVerdict::Continue => {}
+                    FrontierVerdict::Inconclusive => std::process::exit(3),
+                    FrontierVerdict::OfflineOnly => std::process::exit(1),
+                }
             }
             BenchCmd::Longitudinal {
                 repo,
