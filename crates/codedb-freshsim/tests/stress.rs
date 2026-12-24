@@ -190,8 +190,7 @@ fn v2_scale_stress() {
     // Target repo is configurable via CODEDB_STRESS_REPO; defaults to a local
     // checkout of lini. The test is `#[ignore]` (run explicitly), and skips
     // gracefully when the repo is absent so it is portable across machines.
-    let repo_env =
-        std::env::var("CODEDB_STRESS_REPO").unwrap_or_else(|_| "/path/to/lini".into());
+    let repo_env = std::env::var("CODEDB_STRESS_REPO").unwrap_or_else(|_| "/path/to/lini".into());
     let stress_repo = Path::new(&repo_env);
 
     println!("\n=== V2 SCALE STRESS ({repo_env}) ===\n");
